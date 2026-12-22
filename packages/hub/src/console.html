@@ -166,6 +166,13 @@
   details.reg summary { cursor: pointer; color: var(--dim); font: 13px var(--mono); }
   .hint { color: var(--dim); font-size: 13px; margin: 6px 0 0; }
   .hint code { font-family: var(--mono); color: var(--paper); background: var(--panel-2); padding: 1px 5px; border-radius: 4px; }
+  .toolrow { display: flex; gap: 10px; flex-wrap: wrap; margin: 12px 0 8px; }
+  .toolrow input[type=text] { flex: 1; width: auto; min-width: 220px; }
+  .items { margin: 8px 0; padding-left: 18px; font: 12.5px var(--mono); color: var(--dim); }
+  pre.diff span { display: block; white-space: pre-wrap; word-break: break-word; }
+  pre.diff .add { color: var(--mint); background: rgba(98,217,164,0.09); }
+  pre.diff .del { color: var(--ember); background: rgba(224,106,85,0.11); }
+  pre.diff .gap { color: var(--dim); }
 </style>
 </head>
 <body>
@@ -190,6 +197,8 @@
     hub: null,
     apps: [],
     includeDeleted: false,
+    filter: { app: '', text: '' },
+    compare: null, // { base, revision } while a comparison is open
   };
   // Bumped on every view change, so a slow response can't replace a later view.
   let nav = 0;
@@ -264,6 +273,175 @@
     if (sec < 14 * 86400) return Math.round(sec / 86400) + 'd ago';
     return new Date(t).toISOString().slice(0, 10);
   };
+
+  function downloadJson(name, value) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' }));
+    a.download = name;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }
+
+  // Multi-line strings are split too, so a note's body compares line by line.
+  const artifactLines = (artifact) => ['title: ' + artifact.title].concat(
+    JSON.stringify(artifact.payload ?? null, null, 2).split('\n')
+      .flatMap((line) => line.split(/(?<=(?<!\\)(?:\\\\)*\\n)/)));
+
+  // Longest-common-subsequence diff, as [' ' | '-' | '+', line] pairs.
+  function diffLines(a, b) {
+    let start = 0;
+    while (start < a.length && start < b.length && a[start] === b[start]) start += 1;
+    let endA = a.length;
+    let endB = b.length;
+    while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) { endA -= 1; endB -= 1; }
+    const x = a.slice(start, endA);
+    const y = b.slice(start, endB);
+    const out = a.slice(0, start).map((line) => [' ', line]);
+    let i = 0;
+    let j = 0;
+    // Past this size the table costs too much; show the block as replaced.
+    if (x.length * y.length <= 4e6) {
+      const w = y.length + 1;
+      const common = new Uint32Array((x.length + 1) * w);
+      for (let m = x.length - 1; m >= 0; m -= 1) {
+        for (let n = y.length - 1; n >= 0; n -= 1) {
+          common[m * w + n] = x[m] === y[n]
+            ? common[(m + 1) * w + n + 1] + 1
+            : Math.max(common[(m + 1) * w + n], common[m * w + n + 1]);
+        }
+      }
+      while (i < x.length && j < y.length) {
+        if (x[i] === y[j]) { out.push([' ', x[i]]); i += 1; j += 1; }
+        else if (common[(i + 1) * w + j] >= common[i * w + j + 1]) { out.push(['-', x[i]]); i += 1; }
+        else { out.push(['+', y[j]]); j += 1; }
+      }
+    }
+    for (; i < x.length; i += 1) out.push(['-', x[i]]);
+    for (; j < y.length; j += 1) out.push(['+', y[j]]);
+    return out.concat(a.slice(endA).map((line) => [' ', line]));
+  }
+
+  // Changed lines with three lines of context; the rest is folded.
+  function renderDiff(pre, diff) {
+    const near = diff.map(() => false);
+    diff.forEach(([mark], at) => {
+      if (mark !== ' ') for (let k = at - 3; k <= at + 3; k += 1) if (k in near) near[k] = true;
+    });
+    const add = (className, text) => {
+      const span = document.createElement('span');
+      span.className = className;
+      span.textContent = text;
+      pre.append(span);
+    };
+    let folded = 0;
+    const fold = () => {
+      if (folded) add('gap', '… ' + folded + ' unchanged line' + (folded > 1 ? 's' : ''));
+      folded = 0;
+    };
+    diff.forEach(([mark, line], at) => {
+      if (!near[at]) { folded += 1; return; }
+      fold();
+      add(mark === '+' ? 'add' : mark === '-' ? 'del' : '', mark + ' ' + line);
+    });
+    fold();
+  }
+
+  // Compare an export file with the hub and describe what importing would do.
+  // Every entry carries the revision seen here, so nothing is forced: a change
+  // made after this preview is reported as a conflict instead of overwritten.
+  function planImport(file, current, collections) {
+    const onHub = new Map(current.artifacts.map((a) => [a.collection + '/' + a.id, a]));
+    const plan = { added: [], replaced: [], revived: [], removed: [], same: 0, unknown: 0 };
+    for (const entry of file.artifacts) {
+      if (!entry || !collections.includes(entry.collection)) { plan.unknown += 1; continue; }
+      const name = entry.collection + '/' + entry.id;
+      const now = onHub.get(name);
+      const write = {
+        collection: entry.collection, id: entry.id, title: entry.title, updatedAt: entry.updatedAt,
+        payload: entry.payload, encryption: entry.encryption ?? null,
+        baseRevision: now ? now.revision : 0,
+      };
+      const label = name + ' · ' + (entry.title || 'Untitled');
+      if (entry.deleted) {
+        if (now && !now.deleted) {
+          plan.removed.push({ label, send: { collection: entry.collection, id: entry.id, deleted: true, baseRevision: now.revision } });
+        }
+      } else if (!now) plan.added.push({ label, send: write });
+      else if (now.deleted) plan.revived.push({ label, send: write });
+      else if (now.title === entry.title
+        && JSON.stringify(now.payload) === JSON.stringify(entry.payload)
+        && JSON.stringify(now.encryption ?? null) === JSON.stringify(write.encryption)) plan.same += 1;
+      else plan.replaced.push({ label: label + ' (hub r' + now.revision + ')', send: write });
+    }
+    return plan;
+  }
+
+  const itemList = (items) => '<ul class="items">' +
+    items.slice(0, 8).map((item) => '<li>' + esc(item) + '</li>').join('') +
+    (items.length > 8 ? '<li>and ' + (items.length - 8) + ' more</li>' : '') + '</ul>';
+
+  async function importFile(appName, file, panel) {
+    const show = (html) => { panel.innerHTML = '<div class="card"><div class="label">Import</div>' + html + '</div>'; };
+    const fail = (message) => show('<div class="status err">' + esc(message) + '</div>');
+    const url = '/v1/apps/' + encodeURIComponent(appName) + '/bundle';
+    show('<div class="dim">Reading…</div>');
+    let bundle;
+    try { bundle = JSON.parse(await file.text()); } catch { bundle = null; }
+    if (bundle?.format !== 'tailhub-bundle' || !Array.isArray(bundle.artifacts)) {
+      return fail('"' + file.name + '" is not a Tailhub export.');
+    }
+    let plan;
+    try {
+      const manifest = state.apps.find((a) => a.app === appName);
+      plan = planImport(bundle, await api(url), Object.keys(manifest.collections));
+    } catch (err) { return fail(err.message); }
+
+    const section = (items, heading) => items.length
+      ? '<p>' + heading(items.length) + '</p>' + itemList(items.map((item) => item.label)) : '';
+    const writes = [...plan.added, ...plan.replaced, ...plan.revived];
+    const overwrites = plan.replaced.length + plan.revived.length;
+    show(
+      (bundle.app !== appName
+        ? '<p class="status err">This file was exported from "' + esc(bundle.app) + '", not "' + esc(appName) + '".</p>' : '') +
+      section(plan.added, (n) => '<b>' + n + '</b> new') +
+      section(plan.replaced, (n) => '<b>' + n + '</b> would be overwritten') +
+      section(plan.revived, (n) => '<b>' + n + '</b> deleted on the hub would be brought back') +
+      section(plan.removed, (n) => '<label class="toggle"><input type="checkbox" id="apply-del"> also delete <b>' + n + '</b> that the file records as deleted</label>') +
+      '<p class="hint">' + plan.same + ' unchanged' +
+        (plan.unknown ? ' · ' + plan.unknown + ' in collections this app does not have (ignored)' : '') +
+        (writes.length || plan.removed.length ? '' : ' · nothing to import') + '</p>' +
+      '<div class="btnrow">' +
+        (writes.length || plan.removed.length
+          ? '<button class="act" id="apply">' + (overwrites ? 'Import and overwrite ' + overwrites : 'Import') + '</button>' : '') +
+        '<button class="quiet" id="cancel">' + (writes.length || plan.removed.length ? 'Cancel' : 'Close') + '</button>' +
+      '</div>');
+
+    $('#cancel', panel).addEventListener('click', () => { panel.innerHTML = ''; });
+    const apply = $('#apply', panel);
+    if (!apply) return;
+    const applyDel = $('#apply-del', panel);
+    const selected = () => (applyDel?.checked ? writes.concat(plan.removed) : writes);
+    const refresh = () => { apply.disabled = selected().length === 0; };
+    applyDel?.addEventListener('change', refresh);
+    refresh();
+    apply.addEventListener('click', async () => {
+      apply.disabled = true;
+      let result;
+      try {
+        result = await api(url, {
+          method: 'PUT',
+          body: JSON.stringify({ artifacts: selected().map((item) => item.send), deletions: !!applyDel?.checked }),
+        });
+      } catch (err) {
+        if (!err.body?.conflicts) return fail(err.message);
+        result = err.body;
+      }
+      show('<div class="status ' + (result.conflicts.length ? 'err' : 'ok') + '">Imported ' + Number(result.written) +
+        ', deleted ' + Number(result.deleted || 0) + '.' +
+        (result.conflicts.length ? ' Left alone because the hub changed after the preview:' : '') + '</div>' +
+        (result.conflicts.length ? itemList(result.conflicts) : ''));
+    });
+  }
 
   async function api(path, init) {
     const headers = Object.assign({ Authorization: 'Bearer ' + state.token }, (init && init.headers) || {});
@@ -439,6 +617,8 @@
     const app = state.apps.find((a) => a.app === appName);
     if (!app) return viewApps();
     const ticket = ++nav;
+    state.compare = null;
+    if (state.filter.app !== appName) state.filter = { app: appName, text: '' };
     main.innerHTML = `
       <div class="crumbs"><a href="#" id="home">apps</a> / <span class="here">${esc(appName)}</span></div>
       <h2>${esc(app.name || appName)}${launchLink(app, 'inline')}</h2>
@@ -447,8 +627,16 @@
         ${app.tokenCount ? '<button class="danger" id="revoke">Revoke all app tokens</button>' : ''}
         <span class="status" id="tokst"></span>
       </div>
+      <div class="toolrow">
+        <input type="text" id="filter" placeholder="Filter by title, id or device" aria-label="Filter artifacts" value="${esc(state.filter.text)}">
+        <button class="quiet" id="export">Export app</button>
+        <button class="quiet" id="import">Import…</button>
+        <input type="file" id="import-file" accept=".json,application/json" hidden>
+      </div>
       <label class="toggle"><input type="checkbox" id="show-del" ${state.includeDeleted ? 'checked' : ''}>
         show deleted artifacts</label>
+      <span class="status" id="toolst"></span>
+      <div id="import-panel"></div>
       <div id="collections"><div class="empty">Loading…</div></div>`;
     $('#home').addEventListener('click', (e) => { e.preventDefault(); viewApps(); });
     const revoke = $('#revoke');
@@ -465,6 +653,42 @@
       viewApp(appName);
     });
 
+    // Rows are hidden in place, so typing survives live refreshes.
+    const applyFilter = () => {
+      const q = state.filter.text.trim().toLowerCase();
+      main.querySelectorAll('#collections .card').forEach((card) => {
+        const rows = card.querySelectorAll('tr.row');
+        let shown = 0;
+        rows.forEach((tr) => {
+          tr.hidden = !!q && !tr.dataset.search.includes(q);
+          if (!tr.hidden) shown += 1;
+        });
+        if (!rows.length) return;
+        card.querySelector('.count').textContent = q ? shown + ' of ' + rows.length : rows.length;
+        card.querySelector('.nomatch').hidden = shown > 0;
+      });
+    };
+    $('#filter').addEventListener('input', (e) => {
+      state.filter.text = e.target.value;
+      applyFilter();
+    });
+    $('#export').addEventListener('click', async () => {
+      const st = $('#toolst');
+      st.className = 'status';
+      st.textContent = '';
+      try {
+        const bundle = await api('/v1/apps/' + encodeURIComponent(appName) + '/bundle');
+        downloadJson(appName + '-export-' + bundle.exportedAt.slice(0, 10) + '.json', bundle);
+        st.textContent = 'Exported ' + bundle.artifacts.length + ' artifacts.';
+      } catch (err) { st.className = 'status err'; st.textContent = err.message; }
+    });
+    $('#import').addEventListener('click', () => $('#import-file').click());
+    $('#import-file').addEventListener('change', (e) => {
+      const [file] = e.target.files;
+      if (file) importFile(appName, file, $('#import-panel'));
+      e.target.value = '';
+    });
+
     let latest = 0;
     const loadCollections = async () => {
       const load = ++latest;
@@ -475,7 +699,8 @@
           const q = state.includeDeleted ? '?includeDeleted=1' : '';
           const { artifacts } = await api('/v1/apps/' + encodeURIComponent(appName) + '/' + encodeURIComponent(collection) + q);
           const rows = artifacts.map((a) => `
-            <tr class="row" data-c="${esc(collection)}" data-id="${esc(a.id)}">
+            <tr class="row" data-c="${esc(collection)}" data-id="${esc(a.id)}"
+                data-search="${esc([a.title, a.id, a.deviceName, a.deviceId].join('\n').toLowerCase())}">
               <td>${esc(a.title)}
                 ${a.encrypted ? '<span class="chip enc">encrypted</span>' : ''}
                 ${a.deleted ? '<span class="chip del">deleted</span>' : ''}
@@ -488,10 +713,11 @@
             </tr>`).join('');
           sections.push(`
             <div class="card">
-              <div class="label">${esc(collection)} · ${artifacts.length}</div>
+              <div class="label">${esc(collection)} · <span class="count">${artifacts.length}</span></div>
               ${artifacts.length ? `<table>
                 <thead><tr><th>Title</th><th>Id</th><th>Rev</th><th>Updated</th><th>Device</th><th>Size</th></tr></thead>
-                <tbody>${rows}</tbody></table>`
+                <tbody>${rows}</tbody></table>
+                <div class="empty nomatch" hidden>No artifacts match the filter.</div>`
               : '<div class="empty">Nothing synced to this collection yet.</div>'}
             </div>`);
         } catch (err) {
@@ -503,6 +729,7 @@
       holder.innerHTML = sections.join('');
       holder.querySelectorAll('tr.row').forEach((tr) =>
         tr.addEventListener('click', () => viewArtifact(appName, tr.dataset.c, tr.dataset.id)));
+      applyFilter();
     };
     watchApp(appName, async () => {
       if (ticket !== nav) return;
@@ -557,7 +784,8 @@
         <td class="dim">${esc(fmtTime(h.receivedAt))}</td>
         <td class="dim">${esc(h.deviceName || (h.deviceId || '').slice(0, 8) || '—')}</td>
         <td class="num dim">${fmtBytes(h.bytes)}</td>
-        <td>${!h.deleted && h.revision !== meta.revision ? '<button class="quiet" data-restore="' + h.revision + '">Restore</button>' : ''}</td>
+        <td>${record && !record.encryption && !h.deleted && !h.encrypted && h.revision !== meta.revision ? '<button class="quiet" data-compare="' + h.revision + '">Compare</button> ' : ''}
+          ${!h.deleted && h.revision !== meta.revision ? '<button class="quiet" data-restore="' + h.revision + '">Restore</button>' : ''}</td>
       </tr>`).join('');
 
     main.innerHTML = `
@@ -579,6 +807,7 @@
         ${history.length ? '<table><thead><tr><th>Rev</th><th>Title</th><th>Received</th><th>Device</th><th>Size</th><th></th></tr></thead><tbody>' + histRows + '</tbody></table>'
           : '<div class="empty">No retained history for this artifact.</div>'}
       </div>
+      <div id="compare"></div>
       <div class="btnrow">
         ${record ? '<button class="quiet" id="dl">Download JSON</button><button class="danger" id="del">Delete artifact</button>' : ''}
       </div>
@@ -591,14 +820,8 @@
     $('#back').addEventListener('click', (e) => { e.preventDefault(); viewApp(appName); });
 
     if (record) {
-      $('#dl').addEventListener('click', () => {
-        const blob = new Blob([JSON.stringify(record, null, 2)], { type: 'application/json' });
-        const a = document.createElement('a');
-        a.href = URL.createObjectURL(blob);
-        a.download = appName + '-' + collection + '-' + id + '-r' + record.revision + '.json';
-        a.click();
-        URL.revokeObjectURL(a.href);
-      });
+      $('#dl').addEventListener('click', () =>
+        downloadJson(appName + '-' + collection + '-' + id + '-r' + record.revision + '.json', record));
       $('#del').addEventListener('click', async () => {
         if (!confirm('Delete "' + meta.title + '"? A tombstone revision is written; retained history stays restorable.')) return;
         busy = true;
@@ -611,6 +834,32 @@
           const st = $('#st'); st.className = 'status err'; st.textContent = err.message;
         }
       });
+    }
+    const compare = async (revision) => {
+      const wanted = (state.compare = { base, revision });
+      const panel = $('#compare');
+      let old;
+      try { old = await api(base + '/history/' + revision); }
+      catch (err) { old = { error: err.message }; }
+      if (ticket !== nav || state.compare !== wanted) return;
+      panel.innerHTML = '<div class="card"><div class="label">r' + Number(revision) + ' compared with r' +
+        Number(meta.revision) + ' (current)</div><pre class="payload diff"></pre>' +
+        '<div class="btnrow"><button class="quiet" id="close-compare">Close</button></div></div>';
+      $('#close-compare').addEventListener('click', () => { state.compare = null; panel.innerHTML = ''; });
+      const pre = panel.querySelector('pre');
+      const diff = old.error || old.encryption ? null : diffLines(artifactLines(old), artifactLines(record));
+      if (!diff) pre.textContent = old.error || 'That revision is encrypted; the hub cannot compare it.';
+      else if (diff.every(([mark]) => mark === ' ')) pre.textContent = 'Title and payload are identical.';
+      else renderDiff(pre, diff);
+    };
+    main.querySelectorAll('[data-compare]').forEach((btn) =>
+      btn.addEventListener('click', async () => {
+        await compare(Number(btn.dataset.compare));
+        $('#compare').scrollIntoView({ block: 'nearest' });
+      }));
+    // A live refresh redraws the view; put the open comparison back.
+    if (state.compare?.base === base && main.querySelector('[data-compare="' + state.compare.revision + '"]')) {
+      compare(state.compare.revision);
     }
     const restoreButtons = main.querySelectorAll('[data-restore]');
     const setRestoring = (busy) => restoreButtons.forEach((b) => { b.disabled = busy; });

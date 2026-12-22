@@ -36,6 +36,7 @@ personal deployment: one operator, a handful of devices, a private network.
 | Tailscale (the company) | Coordination metadata only — never payloads (WireGuard is end-to-end between your nodes; Serve terminates TLS **on your own machine**). |
 | Hub disk | Artifact metadata + payloads; ciphertext only where apps seal payloads. |
 | Another app on the same hub | Server-side, nothing — a token is scoped to its own app's namespace. But apps **co-hosted on the same origin** (`/apps/*`) share `localStorage`, so a co-hosted app can read another's stored token in the browser; isolate untrusted apps by origin. |
+| A change-stream listener (`/v1/events/:app`) | Metadata of that app's new revisions (ids, titles, device names), never payloads. It needs the same token as listing them, and is cut off when that token is revoked. |
 | A tailnet device without a token | `/health`, the console shell, hosted app shells (`/apps/*` static files are public-on-tailnet by design — PWA shells must load before login; never put secrets in static files). |
 
 ## End-to-end encryption
@@ -79,6 +80,11 @@ identity is attribution, not authorization — authorization is tokens.
   refused with 413 before any of the body is read, and the connection is
   closed. Headers must arrive within 30 s and a whole request within 5 min.
 - Atomic writes; corrupt files are quarantined, never deleted.
+- Change streams re-read the manifest before every event and keep-alive, so a
+  token removed by editing the file stops receiving too. At most 100 are open
+  at once, and a listener that stops reading is disconnected.
+- A console export is a plain file of everything in the app: unsealed payloads
+  are readable by anyone who gets it. Sealed payloads stay ciphertext.
 - Request logs contain method/path/status only — never tokens or payloads.
 - On POSIX the data dir is created and kept at mode `0700`, and every file
   the hub writes (artifacts, history, manifests, the admin token) is `0600`,

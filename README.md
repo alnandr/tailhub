@@ -65,6 +65,8 @@ Every artifact gets, for free:
   one-click restore (rollback is an insurance policy for sync bugs).
 - **Tombstones** — deletions propagate between devices instead of deleted data
   resurrecting from a stale peer.
+- **Live updates** — apps can watch for new revisions instead of polling; the
+  stream carries metadata, never payloads.
 - **Attribution** — device name/id per revision, optionally the Tailscale
   identity when fronted by Tailscale Serve.
 - **Optional end-to-end encryption** — the SDK seals payloads with a
@@ -151,6 +153,9 @@ await hub.push('notes', id, { payload: { body }, baseRevision: 0, title: 'Grocer
 const result = await hub.pull('notes', id, { etag: lastEtag });
 if (!result.notModified) render(result.record);
 
+// or be told when something changes (list after every reconnect)
+const stop = hub.watch({ onConnect: refresh, onChange: refresh });
+
 // end-to-end encrypted (hub sees ciphertext only), bound to this artifact
 const sealed = await sealPayload({ body }, passphrase, { app: 'notes', collection: 'notes', id });
 await hub.push('notes', id, { payload: sealed.payload, encryption: sealed.encryption, baseRevision: rev });
@@ -179,9 +184,7 @@ v0.1 — extracted, generalized, and covered by an automated test suite
 traversal; CI on Linux/macOS/Windows × Node 22/24), running the patterns
 proven in Bottomline.
 
-Planned next: change notifications (SSE) instead of polling · replaying
-tombstones through bundle import · per-user access via Tailscale identity ·
-`tsnet` embedding so the hub joins the tailnet as its own node · Swift/Kotlin
+Planned next: per-user access via Tailscale identity · `tsnet` embedding so the hub joins the tailnet as its own node · Swift/Kotlin
 client kits — the full list lives in [docs/roadmap.md](docs/roadmap.md).
 
 ## Sustainability

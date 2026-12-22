@@ -197,3 +197,112 @@ describe('retry helpers', () => {
     assert.equal(attempts, 1);
   });
 });
+
+/** A fetch whose successful responses are event streams the test writes to. */
+function streamingFetch(statuses: number[] = []) {
+  const streams: Array<{ send: (text: string) => void; end: () => void }> = [];
+  const urls: string[] = [];
+  const impl = (async (url: any, init: any) => {
+    urls.push(String(url));
+    const status = statuses.shift() ?? 200;
+    if (status !== 200) {
+      return new Response(JSON.stringify({ message: `status ${status}` }), { status });
+    }
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        init.signal.addEventListener('abort', () => controller.error(new Error('aborted')));
+        streams.push({
+          send: (text) => controller.enqueue(new TextEncoder().encode(text)),
+          end: () => controller.close(),
+        });
+      },
+    });
+    return new Response(body, { status: 200 });
+  }) as typeof fetch;
+  return { impl, urls, streams };
+}
+
+async function eventually(condition: () => boolean): Promise<void> {
+  const deadline = Date.now() + 2000;
+  while (!condition()) {
+    if (Date.now() > deadline) assert.fail('condition was never met');
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+}
+
+describe('watch', () => {
+  it('parses split events, reconnects after a drop, and stops on request', async () => {
+    const hub = streamingFetch();
+    const changes: string[] = [];
+    let connects = 0;
+    const stop = client(hub.impl).watch({
+      onConnect: () => (connects += 1),
+      onChange: (change) => changes.push(`${change.id}@${change.revision}`),
+      retryDelaysMs: [1],
+    });
+
+    await eventually(() => hub.streams.length === 1);
+    assert.equal(hub.urls[0], 'http://hub.test:4747/v1/events/notes');
+    hub.streams[0]!.send(': connected\n\nevent: change\ndata: {"id":"a",');
+    hub.streams[0]!.send('"revision":1}\n\n: ping\n\n');
+    hub.streams[0]!.send('event: change\ndata: {"id":"b","revision":4}\n\n');
+    await eventually(() => changes.length === 2);
+    assert.deepEqual(changes, ['a@1', 'b@4']);
+
+    hub.streams[0]!.end();
+    await eventually(() => connects === 2);
+    stop();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(hub.urls.length, 2);
+  });
+
+  it('gives up on a refused token but retries a busy hub', async () => {
+    const hub = streamingFetch([503, 401]);
+    const errors: Array<[string, boolean]> = [];
+    client(hub.impl).watch({
+      onChange: () => assert.fail('no changes expected'),
+      onError: (error, willRetry) => errors.push([error.message, willRetry]),
+      retryDelaysMs: [1],
+    });
+    await eventually(() => errors.length === 2);
+    assert.deepEqual(errors, [
+      ['status 503', true],
+      ['status 401', false],
+    ]);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(hub.urls.length, 2);
+  });
+
+  it('reconnects when the stream goes silent', async () => {
+    const hub = streamingFetch();
+    const abort = new AbortController();
+    let connects = 0;
+    client(hub.impl).watch({
+      onChange: () => undefined,
+      onConnect: () => (connects += 1),
+      signal: abort.signal,
+      idleTimeoutMs: 20,
+      retryDelaysMs: [1],
+    });
+    await eventually(() => connects >= 2);
+    abort.abort();
+  });
+
+  it('keeps watching when a callback throws', async () => {
+    const hub = streamingFetch();
+    const seen: string[] = [];
+    const errors: string[] = [];
+    const stop = client(hub.impl).watch({
+      onChange: (change) => {
+        seen.push(change.id);
+        throw new Error(`boom ${change.id}`);
+      },
+      onError: (error) => errors.push(error.message),
+    });
+    await eventually(() => hub.streams.length === 1);
+    hub.streams[0]!.send('event: change\ndata: {"id":"a"}\n\nevent: change\ndata: {"id":"b"}\n\n');
+    await eventually(() => seen.length === 2);
+    assert.deepEqual(errors, ['boom a', 'boom b']);
+    stop();
+  });
+});

@@ -206,7 +206,11 @@ function parseStoredArtifact(raw: string, file: string): StoredArtifact {
 export class ArtifactStore {
   private tail: Promise<void> = Promise.resolve();
 
-  constructor(private readonly dataDir: string) {}
+  constructor(
+    private readonly dataDir: string,
+    /** Told about every accepted revision, tombstones included. */
+    private readonly onChange?: (change: ArtifactMeta) => void
+  ) {}
 
   /**
    * Store-wide asynchronous mutex. Reads share the queue too, so a bundle
@@ -433,6 +437,7 @@ export class ArtifactStore {
     };
 
     await atomicWriteJson(this.currentPath(input.app, input.collection, input.id), record);
+    this.onChange?.(toMeta(record));
     await this.writeHistoryUnlocked(record, limits.historyKeep);
     return { ok: true, record, created: !existing || existing.deleted };
   }
@@ -497,6 +502,7 @@ export class ArtifactStore {
         encryption: null,
       };
       await atomicWriteJson(this.currentPath(app, collection, id), tombstone);
+      this.onChange?.(toMeta(tombstone));
       await this.writeHistoryUnlocked(tombstone, limits.historyKeep);
       return { ok: true, record: tombstone };
     });

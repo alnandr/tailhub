@@ -693,6 +693,22 @@ describe('static app hosting', () => {
     assert.equal(none.status, 404);
   });
 
+  it('redirects the app root to a trailing slash so relative URLs resolve', async () => {
+    const res = await fetch(`${base}/apps/notes?from=home`, { redirect: 'manual' });
+    assert.equal(res.status, 308);
+    assert.equal(res.headers.get('location'), '/apps/notes/?from=home');
+    const unhosted = await fetch(`${base}/apps/unknown-app`, { redirect: 'manual' });
+    assert.equal(unhosted.status, 404);
+  });
+
+  it('answers 400, not 500, to a malformed request target', async () => {
+    for (const target of ['//', '//v1/hub', 'http://[']) {
+      const res = await rawGet(target);
+      assert.equal(res.status, 400, target);
+      assert.match(res.body, /Invalid URL/, target);
+    }
+  });
+
   it('does not follow a symlink that escapes www', async (t) => {
     const www = path.join(dataDir, 'apps', 'notes', 'www');
     await fs.mkdir(www, { recursive: true });

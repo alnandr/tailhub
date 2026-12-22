@@ -652,8 +652,17 @@ export function createHub(options: HubOptions): Hub {
     throw new HttpProblem(404, 'Not found', 'Unknown route.');
   }
 
+  function parseRequestUrl(target: string): URL {
+    // "//host/path" is protocol-relative: URL would read the first segment as
+    // a hostname and silently route to a different path.
+    if (!target.startsWith('//') && URL.canParse(target, 'http://tailhub.internal')) {
+      return new URL(target, 'http://tailhub.internal');
+    }
+    throw new HttpProblem(400, 'Invalid URL', 'The request URL could not be parsed.');
+  }
+
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const url = new URL(req.url ?? '/', 'http://tailhub.internal');
+    const url = parseRequestUrl(req.url ?? '/');
     const segments = url.pathname
       .split('/')
       .filter(Boolean)
@@ -701,6 +710,13 @@ export function createHub(options: HubOptions): Hub {
         if (isValidAppName(appName)) {
           const manifest = await loadManifest(dataDir, appName);
           if (manifest?.www === true) {
+            // Without the slash, the page's relative links and service worker
+            // would resolve against /apps/ instead of the app.
+            if (segments.length === 2 && !url.pathname.endsWith('/')) {
+              res.writeHead(308, { Location: `/apps/${appName}/${url.search}` });
+              res.end();
+              return;
+            }
             const ok = await serveStaticTree(res, wwwDir(dataDir, appName), segments.slice(2).join('/'));
             if (ok) return;
           }

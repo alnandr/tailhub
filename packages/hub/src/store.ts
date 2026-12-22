@@ -8,7 +8,8 @@
  *    checks + writes + history updates behave as one logical transaction;
  *  - writes are atomic (temp file + rename), so a crash never leaves a
  *    half-written artifact;
- *  - unparseable files are quarantined (renamed aside), never deleted;
+ *  - unparseable files are quarantined (renamed aside), never deleted; a file
+ *    that merely cannot be read is left alone and the error is reported;
  *  - optimistic concurrency: a push must name the revision it built on
  *    (baseRevision) and is refused with the winning metadata otherwise.
  *
@@ -269,6 +270,28 @@ export class ArtifactStore {
     return record;
   }
 
+  /**
+   * For bulk reads. Returns null for a file that is gone or that failed to
+   * parse (and was quarantined). Read errors propagate: a file the hub cannot
+   * read right now (permissions, too many open files) is not corrupt.
+   */
+  private async readRecordFile(file: string): Promise<StoredArtifact | null> {
+    let raw: string;
+    try {
+      raw = await fs.readFile(file, 'utf8');
+    } catch (error) {
+      if (isNotFound(error)) return null;
+      throw error;
+    }
+    try {
+      return parseStoredArtifact(raw, file);
+    } catch (error) {
+      await quarantineFile(file).catch(() => undefined);
+      console.error('tailhub: quarantined corrupt artifact', path.basename(file), error);
+      return null;
+    }
+  }
+
   private async writeHistoryUnlocked(record: StoredArtifact, historyKeep: number): Promise<void> {
     if (historyKeep <= 0) return;
     const dir = this.historyDirFor(record.app, record.collection, record.id);
@@ -291,10 +314,25 @@ export class ArtifactStore {
     }
   }
 
+  /** Highest revision number on disk in an artifact's history, or 0. */
+  private async lastRetainedRevision(app: string, collection: string, id: string): Promise<number> {
+    let names: string[];
+    try {
+      names = await fs.readdir(this.historyDirFor(app, collection, id));
+    } catch (error) {
+      if (isNotFound(error)) return 0;
+      throw error;
+    }
+    return names
+      .filter((n) => HISTORY_FILE_PATTERN.test(n))
+      .reduce((highest, name) => Math.max(highest, Number(name.slice(1, 10))), 0);
+  }
+
   private async listUnlocked(
     app: string,
     collection: string,
-    includeDeleted: boolean
+    includeDeleted: boolean,
+    onUnreadable: 'throw' | 'skip' = 'throw'
   ): Promise<ArtifactMeta[]> {
     const dir = this.collectionDir(app, collection);
     let names: string[];
@@ -308,13 +346,16 @@ export class ArtifactStore {
     for (const name of names) {
       if (name.startsWith('.') || !name.endsWith('.json')) continue;
       const file = path.join(dir, name);
+      let record: StoredArtifact | null;
       try {
-        const record = parseStoredArtifact(await fs.readFile(file, 'utf8'), file);
-        if (record.deleted && !includeDeleted) continue;
-        metas.push(toMeta(record));
-      } catch {
-        await quarantineFile(file).catch(() => undefined);
+        record = await this.readRecordFile(file);
+      } catch (error) {
+        if (onUnreadable === 'throw') throw error;
+        console.error('tailhub: could not read artifact', name, error);
+        continue;
       }
+      if (!record || (record.deleted && !includeDeleted)) continue;
+      metas.push(toMeta(record));
     }
     metas.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     return metas;
@@ -364,6 +405,12 @@ export class ArtifactStore {
       };
     }
 
+    // A quarantined current record leaves its history behind. Numbering must
+    // continue from there, or pruning would drop the newest write as "oldest".
+    const previousRevision =
+      existing?.revision ??
+      (await this.lastRetainedRevision(input.app, input.collection, input.id));
+
     const now = new Date().toISOString();
     const record: StoredArtifact = {
       format: 'tailhub-artifact',
@@ -372,7 +419,7 @@ export class ArtifactStore {
       collection: input.collection,
       id: input.id,
       title: input.title.trim() || 'Untitled',
-      revision: (existing?.revision ?? 0) + 1,
+      revision: previousRevision + 1,
       updatedAt: input.updatedAt?.trim() || now,
       receivedAt: now,
       deviceId: context.deviceId,
@@ -467,14 +514,8 @@ export class ArtifactStore {
       }
       const metas: ArtifactMeta[] = [];
       for (const name of names.filter((n) => HISTORY_FILE_PATTERN.test(n)).sort().reverse()) {
-        const file = path.join(dir, name);
-        let record: StoredArtifact;
-        try {
-          record = parseStoredArtifact(await fs.readFile(file, 'utf8'), file);
-        } catch {
-          await quarantineFile(file).catch(() => undefined);
-          continue;
-        }
+        const record = await this.readRecordFile(path.join(dir, name));
+        if (!record) continue;
         assertSameId(record, id);
         metas.push(toMeta(record));
       }
@@ -597,7 +638,7 @@ export class ArtifactStore {
           if (!isNotFound(error)) throw error;
         }
         for (const collection of collections) {
-          count += (await this.listUnlocked(appName, collection, false)).length;
+          count += (await this.listUnlocked(appName, collection, false, 'skip')).length;
         }
       }
       return count;

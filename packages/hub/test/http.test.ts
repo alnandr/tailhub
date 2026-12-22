@@ -618,6 +618,42 @@ describe('bundles', () => {
   });
 });
 
+describe('bundle encryption policy', () => {
+  const envelope = {
+    v: 1,
+    algo: 'AES-GCM-256',
+    kdf: 'PBKDF2-SHA-256',
+    iterations: 310000,
+    salt: 'c2FsdA==',
+    iv: 'aXY=',
+  };
+
+  for (const [collection, encryption, label] of [
+    ['sealed', null, 'Encryption required'],
+    ['plain', envelope, 'Encryption not allowed'],
+  ] as const) {
+    it(`refuses the whole import when "${collection}" would be violated`, async () => {
+      const res = await jfetch('/v1/apps/notes/bundle', {
+        method: 'PUT',
+        token: APP_TOKEN,
+        body: JSON.stringify({
+          force: true,
+          artifacts: [
+            { collection: 'notes', id: `before-${collection}`, payload: {} },
+            { collection, id: 'smuggled', payload: 'x', encryption },
+          ],
+        }),
+      });
+      assert.equal(res.status, 400);
+      assert.equal(res.body.error, label);
+      assert.match(res.body.message, /smuggled/);
+      for (const path of [`notes/before-${collection}`, `${collection}/smuggled`]) {
+        assert.equal((await jfetch(`/v1/apps/notes/${path}`, { token: APP_TOKEN })).status, 404);
+      }
+    });
+  }
+});
+
 describe('static app hosting', () => {
   it('serves files for www apps and blocks traversal', async () => {
     const www = path.join(dataDir, 'apps', 'notes', 'www');

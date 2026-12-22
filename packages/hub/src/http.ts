@@ -37,6 +37,7 @@ import {
   validateManifest,
   wwwDir,
   type AppManifest,
+  type CollectionPolicy,
 } from './manifests.js';
 import { NO_FRAMING_HEADERS, serveFile, serveStaticTree } from './static.js';
 import {
@@ -204,6 +205,29 @@ function validateEncryptionMeta(value: unknown): EncryptionMeta | null {
     salt: v.salt,
     iv: v.iv,
   };
+}
+
+function assertEncryptionPolicy(
+  policy: CollectionPolicy,
+  collection: string,
+  encryption: EncryptionMeta | null,
+  artifact?: string
+): void {
+  const subject = artifact ? ` (bundle entry "${artifact}")` : '';
+  if (policy.encryption === 'required' && !encryption) {
+    throw new HttpProblem(
+      400,
+      'Encryption required',
+      `Collection "${collection}" only accepts end-to-end encrypted payloads${subject}.`
+    );
+  }
+  if (policy.encryption === 'none' && encryption) {
+    throw new HttpProblem(
+      400,
+      'Encryption not allowed',
+      `Collection "${collection}" does not accept encrypted payloads${subject}.`
+    );
+  }
 }
 
 type PushBody = {
@@ -429,6 +453,12 @@ export function createHub(options: HubOptions): Hub {
           const entryValue =
             force && !Number.isInteger(e.baseRevision) ? { ...e, baseRevision: 0 } : e;
           const push = validatePushBody(entryValue);
+          assertEncryptionPolicy(
+            manifest.collections[collection] ?? {},
+            collection,
+            push.encryption,
+            id
+          );
           entries.push({
             collection,
             id,
@@ -471,7 +501,6 @@ export function createHub(options: HubOptions): Hub {
       );
     }
     const limits = limitsFor(manifest, collection);
-    const encryptionPolicy = policy.encryption ?? 'optional';
 
     if (segments.length === 4) {
       if (req.method !== 'GET') throw new HttpProblem(405, 'Method not allowed', 'Use GET.');
@@ -512,20 +541,7 @@ export function createHub(options: HubOptions): Hub {
       }
       if (req.method === 'PUT') {
         const body = validatePushBody(await readJsonBody(req, maxRequestBytes));
-        if (encryptionPolicy === 'required' && !body.encryption) {
-          throw new HttpProblem(
-            400,
-            'Encryption required',
-            `Collection "${collection}" only accepts end-to-end encrypted payloads.`
-          );
-        }
-        if (encryptionPolicy === 'none' && body.encryption) {
-          throw new HttpProblem(
-            400,
-            'Encryption not allowed',
-            `Collection "${collection}" does not accept encrypted payloads.`
-          );
-        }
+        assertEncryptionPolicy(policy, collection, body.encryption);
         const result = await store.put(
           {
             app: appName,

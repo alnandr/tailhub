@@ -203,6 +203,10 @@ function parseStoredArtifact(raw: string, file: string): StoredArtifact {
   return value as StoredArtifact;
 }
 
+export type BundleEntry =
+  | Omit<PutArtifactInput, 'app'>
+  | { deletion: true; collection: string; id: string; baseRevision?: number };
+
 export class ArtifactStore {
   private tail: Promise<void> = Promise.resolve();
 
@@ -464,6 +468,48 @@ export class ArtifactStore {
     return this.withLock(() => this.putUnlocked(input, context, limits));
   }
 
+  private async removeUnlocked(
+    app: string,
+    collection: string,
+    id: string,
+    context: WriteContext & { baseRevision?: number },
+    limits: CollectionLimits
+  ): Promise<RemoveArtifactResult> {
+    const existing = await this.readCurrentUnlocked(app, collection, id);
+    if (!existing || existing.deleted) return { ok: false, reason: 'not-found' };
+    if (context.force !== true && context.baseRevision !== existing.revision) {
+      return {
+        ok: false,
+        reason: 'conflict',
+        remote: toMeta(existing),
+        message: `Hub revision ${existing.revision} does not match base revision ${context.baseRevision ?? 0}.`,
+      };
+    }
+    const now = new Date().toISOString();
+    const tombstone: StoredArtifact = {
+      format: 'tailhub-artifact',
+      version: 1,
+      app,
+      collection,
+      id,
+      title: existing.title,
+      revision: existing.revision + 1,
+      updatedAt: now,
+      receivedAt: now,
+      deviceId: context.deviceId,
+      deviceName: context.deviceName,
+      tailscaleUser: context.tailscaleUser,
+      hash: null,
+      bytes: 0,
+      deleted: true,
+      encryption: null,
+    };
+    await atomicWriteJson(this.currentPath(app, collection, id), tombstone);
+    this.onChange?.(toMeta(tombstone));
+    await this.writeHistoryUnlocked(tombstone, limits.historyKeep);
+    return { ok: true, record: tombstone };
+  }
+
   async remove(
     app: string,
     collection: string,
@@ -471,41 +517,7 @@ export class ArtifactStore {
     context: WriteContext & { baseRevision?: number },
     limits: CollectionLimits
   ): Promise<RemoveArtifactResult> {
-    return this.withLock(async () => {
-      const existing = await this.readCurrentUnlocked(app, collection, id);
-      if (!existing || existing.deleted) return { ok: false, reason: 'not-found' };
-      if (context.force !== true && context.baseRevision !== existing.revision) {
-        return {
-          ok: false,
-          reason: 'conflict',
-          remote: toMeta(existing),
-          message: `Hub revision ${existing.revision} does not match base revision ${context.baseRevision ?? 0}.`,
-        };
-      }
-      const now = new Date().toISOString();
-      const tombstone: StoredArtifact = {
-        format: 'tailhub-artifact',
-        version: 1,
-        app,
-        collection,
-        id,
-        title: existing.title,
-        revision: existing.revision + 1,
-        updatedAt: now,
-        receivedAt: now,
-        deviceId: context.deviceId,
-        deviceName: context.deviceName,
-        tailscaleUser: context.tailscaleUser,
-        hash: null,
-        bytes: 0,
-        deleted: true,
-        encryption: null,
-      };
-      await atomicWriteJson(this.currentPath(app, collection, id), tombstone);
-      this.onChange?.(toMeta(tombstone));
-      await this.writeHistoryUnlocked(tombstone, limits.historyKeep);
-      return { ok: true, record: tombstone };
-    });
+    return this.withLock(() => this.removeUnlocked(app, collection, id, context, limits));
   }
 
   async history(app: string, collection: string, id: string): Promise<ArtifactMeta[]> {
@@ -590,30 +602,43 @@ export class ArtifactStore {
   }
 
   /**
-   * Bulk import. Each entry goes through the same revision checks as a single
-   * push (or force). Tombstone entries are not replayed in v1 — the HTTP
-   * layer skips them and reports them in `skipped` before they reach this
-   * method, so deletions do not propagate through bundle import.
+   * Bulk import, in bundle order. Each entry goes through the same revision
+   * checks as a single push or delete (or force). The HTTP layer only passes
+   * deletions on when the importer asked for them; one with nothing live to
+   * delete is reported in `missing`.
    */
   async putBundle(
     app: string,
-    entries: Array<Omit<PutArtifactInput, 'app'>>,
+    entries: BundleEntry[],
     context: WriteContext,
     limitsFor: (collection: string) => CollectionLimits
-  ): Promise<{ written: number; conflicts: string[] }> {
+  ): Promise<{ written: number; deleted: number; missing: string[]; conflicts: string[] }> {
     return this.withLock(async () => {
       let written = 0;
+      let deleted = 0;
+      const missing: string[] = [];
       const conflicts: string[] = [];
       for (const entry of entries) {
-        const result = await this.putUnlocked(
-          { ...entry, app },
-          context,
-          limitsFor(entry.collection)
-        );
-        if (result.ok) written += 1;
-        else conflicts.push(`${entry.collection}/${entry.id}: ${result.message}`);
+        const name = `${entry.collection}/${entry.id}`;
+        const limits = limitsFor(entry.collection);
+        if ('deletion' in entry) {
+          const result = await this.removeUnlocked(
+            app,
+            entry.collection,
+            entry.id,
+            { ...context, baseRevision: entry.baseRevision },
+            limits
+          );
+          if (result.ok) deleted += 1;
+          else if (result.reason === 'not-found') missing.push(name);
+          else conflicts.push(`${name}: ${result.message}`);
+        } else {
+          const result = await this.putUnlocked({ ...entry, app }, context, limits);
+          if (result.ok) written += 1;
+          else conflicts.push(`${name}: ${result.message}`);
+        }
       }
-      return { written, conflicts };
+      return { written, deleted, missing, conflicts };
     });
   }
 

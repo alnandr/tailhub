@@ -101,6 +101,16 @@ export type ArtifactBundle = {
   artifacts: ArtifactRecord[];
 };
 
+export type BundleResult = {
+  ok: boolean;
+  written: number;
+  /** Tombstones applied; absent from hubs that cannot replay them. */
+  deleted?: number;
+  conflicts: string[];
+  /** Tombstones left unapplied (not asked for, or nothing to delete). */
+  skipped?: string[];
+};
+
 export type PushResult = {
   ok: true;
   created: boolean;
@@ -670,17 +680,23 @@ export class TailhubClient {
       id: string;
       title?: string;
       updatedAt?: string;
-      payload: unknown;
+      payload?: unknown;
       encryption?: EncryptionMeta | null;
       baseRevision: number;
+      /** A tombstone; applied only with `deletions: true`. */
+      deleted?: boolean;
     }>,
-    options: { force?: boolean } = {}
-  ): Promise<{ ok: boolean; written: number; conflicts: string[] }> {
-    const { data } = await this.request<{ ok: boolean; written: number; conflicts: string[] }>(
+    options: { force?: boolean; deletions?: boolean } = {}
+  ): Promise<BundleResult> {
+    const { data } = await this.request<BundleResult>(
       encodePath('v1', 'apps', this.app, 'bundle'),
       {
         method: 'PUT',
-        body: JSON.stringify({ artifacts, force: options.force === true }),
+        body: JSON.stringify({
+          artifacts,
+          force: options.force === true,
+          deletions: options.deletions === true,
+        }),
       }
     );
     return data;

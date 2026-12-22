@@ -49,7 +49,7 @@ import {
   toMeta,
   type CollectionLimits,
   type EncryptionMeta,
-  type PutArtifactInput,
+  type BundleEntry,
   type StoredArtifact,
   type WriteContext,
 } from './store.js';
@@ -439,7 +439,8 @@ export function createHub(options: HubOptions): Hub {
         if (rawEntries.length === 0) {
           throw new HttpProblem(400, 'Empty bundle', 'Bundle "artifacts" array is empty.');
         }
-        const entries: Array<Omit<PutArtifactInput, 'app'>> = [];
+        const deletions = (body as Record<string, unknown>).deletions === true;
+        const entries: BundleEntry[] = [];
         const skipped: string[] = [];
         for (const rawEntry of rawEntries) {
           if (typeof rawEntry !== 'object' || rawEntry === null) {
@@ -454,10 +455,22 @@ export function createHub(options: HubOptions): Hub {
           if (!isValidArtifactId(id)) {
             throw new HttpProblem(400, 'Invalid bundle entry', `Invalid artifact id "${id}".`);
           }
-          // Tombstones are not replayed by bundle import (v1) — deletions never
-          // propagate implicitly from a backup file.
+          // Deletions never propagate implicitly from a backup file: tombstones
+          // are replayed only when the importer asks with `deletions: true`.
           if (e.deleted === true) {
-            skipped.push(`${collection}/${id}`);
+            if (!deletions) {
+              skipped.push(`${collection}/${id}`);
+              continue;
+            }
+            const baseRevision = Number.isInteger(e.baseRevision) ? (e.baseRevision as number) : undefined;
+            if (!force && baseRevision === undefined) {
+              throw new HttpProblem(
+                400,
+                'Invalid bundle entry',
+                `Deletion of "${collection}/${id}" needs baseRevision (or force).`
+              );
+            }
+            entries.push({ deletion: true, collection, id, baseRevision });
             continue;
           }
           // A raw exported bundle carries "revision", not "baseRevision"; with
@@ -485,12 +498,14 @@ export function createHub(options: HubOptions): Hub {
           ...writeContext(req),
           force,
         }, (collection) => limitsFor(manifest, collection));
-        const status = result.conflicts.length > 0 && result.written === 0 ? 409 : 200;
+        const applied = result.written + result.deleted;
+        const status = result.conflicts.length > 0 && applied === 0 ? 409 : 200;
         return sendJson(res, status, {
           ok: result.conflicts.length === 0,
           written: result.written,
+          deleted: result.deleted,
           conflicts: result.conflicts,
-          skipped,
+          skipped: [...skipped, ...result.missing],
         });
       }
       throw new HttpProblem(405, 'Method not allowed', 'Use GET or PUT.');

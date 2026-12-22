@@ -198,6 +198,21 @@ describe('retry helpers', () => {
   });
 });
 
+describe('pushBundle', () => {
+  it('asks for deletions only when told to', async () => {
+    const reply = { status: 200, body: { ok: true, written: 0, deleted: 1, conflicts: [] } };
+    const { impl, calls } = fakeFetch([reply, reply]);
+    const entries = [{ collection: 'notes', id: 'a', deleted: true, baseRevision: 1 }];
+    await client(impl).pushBundle(entries);
+    const result = await client(impl).pushBundle(entries, { deletions: true });
+    assert.equal(result.deleted, 1);
+    assert.deepEqual(
+      calls.map((c) => (JSON.parse(String(c.init.body)) as { deletions: boolean }).deletions),
+      [false, true]
+    );
+  });
+});
+
 /** A fetch whose successful responses are event streams the test writes to. */
 function streamingFetch(statuses: number[] = []) {
   const streams: Array<{ send: (text: string) => void; end: () => void }> = [];

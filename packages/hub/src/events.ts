@@ -34,6 +34,9 @@ export class ChangeFeed {
   }
 
   open(app: string, res: ServerResponse, authorized: Stream['authorized']): void {
+    // Gone while its token was being checked: 'close' already fired, so
+    // registering it would hold a slot forever.
+    if (res.destroyed) return;
     const stream: Stream = { res, authorized };
     let set = this.streams.get(app);
     if (!set) this.streams.set(app, (set = new Set()));

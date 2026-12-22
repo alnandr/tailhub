@@ -593,12 +593,19 @@ export class TailhubClient {
     options.signal?.addEventListener('abort', stop);
 
     // A throwing callback is the app's bug; it must not end the stream.
+    const report = (error: Error, willRetry: boolean) => {
+      try {
+        options.onError?.(error, willRetry);
+      } catch {
+        // Nowhere left to report it.
+      }
+    };
     const notify = (callback: () => void) => {
       if (stopped) return;
       try {
         callback();
       } catch (error) {
-        options.onError?.(error as Error, true);
+        report(error as Error, true);
       }
     };
 
@@ -624,7 +631,7 @@ export class TailhubClient {
           if (!res.ok) throw responseError(res.status, await res.json().catch(() => null));
           if (!res.body) {
             stop();
-            options.onError?.(new Error('Tailhub: this fetch cannot stream; poll instead.'), false);
+            report(new Error('Tailhub: this fetch cannot stream; poll instead.'), false);
             return;
           }
           connectedAt = Date.now();
@@ -645,10 +652,10 @@ export class TailhubClient {
         if (stopped) return;
         if (!isTransientError(error)) {
           stop();
-          options.onError?.(error, false);
+          report(error, false);
           return;
         }
-        options.onError?.(error, true);
+        report(error, true);
         if (connectedAt && Date.now() - connectedAt > 5_000) failures = 0;
         const delay = delays[Math.min(failures, delays.length - 1)] ?? 30_000;
         failures += 1;

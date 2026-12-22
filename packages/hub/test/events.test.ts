@@ -3,7 +3,9 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
+import type { ServerResponse } from 'node:http';
 import { sha256Hex } from '../src/auth.js';
+import { ChangeFeed, MAX_EVENT_STREAMS } from '../src/events.js';
 import { createHub, type Hub } from '../src/http.js';
 
 const ADMIN = 'test-admin-token-0123456789abcdef';
@@ -131,6 +133,13 @@ describe('change stream', () => {
     await stream.until(() => stream.changes().length >= 1);
     assert.deepEqual(stream.changes().map((c) => c.id), ['b']);
     stream.close();
+  });
+
+  it('gives no slot to a listener that already disconnected', () => {
+    const feed = new ChangeFeed(async () => null, 1000);
+    const gone = { destroyed: true } as ServerResponse;
+    for (let i = 0; i <= MAX_EVENT_STREAMS; i += 1) feed.open('notes', gone, () => true);
+    assert.equal(feed.full, false);
   });
 
   it('sends keep-alive pings', async () => {

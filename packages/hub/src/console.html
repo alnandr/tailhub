@@ -188,6 +188,8 @@
     apps: [],
     includeDeleted: false,
   };
+  // Bumped on every view change, so a slow response can't replace a later view.
+  let nav = 0;
 
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
@@ -243,8 +245,12 @@
   }
 
   async function refreshHub() {
-    state.hub = await api('/v1/hub');
-    state.apps = (await api('/v1/apps')).apps;
+    const token = state.token;
+    const hub = await api('/v1/hub');
+    const { apps } = await api('/v1/apps');
+    if (token !== state.token) return; // disconnected meanwhile
+    state.hub = hub;
+    state.apps = apps;
     setFacts();
   }
 
@@ -264,6 +270,7 @@
   // ---- Views ---------------------------------------------------------------
 
   function viewConnect(message) {
+    nav += 1;
     setLed('off');
     main.innerHTML = `
       <div class="crumbs">console</div>
@@ -289,11 +296,14 @@
   }
 
   async function loadHub() {
+    const ticket = ++nav;
     try {
       await refreshHub();
+      if (ticket !== nav) return;
       setLed('on');
       viewApps();
     } catch (err) {
+      if (ticket !== nav) return;
       if (err.status === 401 || err.status === 403) {
         // Don't keep offering (and re-sending) a token the hub refused.
         forgetToken();
@@ -310,6 +320,7 @@
     : '';
 
   function viewApps() {
+    nav += 1;
     const cards = state.apps.map((app) => `
       <div class="app-card" data-app="${esc(app.app)}" role="button" tabindex="0">
         <div class="card-head">
@@ -360,11 +371,12 @@
       let body;
       try { body = JSON.parse($('#manifest').value); }
       catch { st.className = 'status err'; st.textContent = 'That is not valid JSON.'; return; }
+      const ticket = nav;
       try {
         await api('/v1/apps/' + encodeURIComponent(body.app || ''), { method: 'PUT', body: JSON.stringify(body) });
         st.className = 'status ok'; st.textContent = 'Registered "' + body.app + '".';
         await refreshHub();
-        viewApps();
+        if (ticket === nav) viewApps();
       } catch (err) { st.className = 'status err'; st.textContent = err.message; }
     });
   }
@@ -372,6 +384,7 @@
   async function viewApp(appName) {
     const app = state.apps.find((a) => a.app === appName);
     if (!app) return viewApps();
+    const ticket = ++nav;
     main.innerHTML = `
       <div class="crumbs"><a href="#" id="home">apps</a> / <span class="here">${esc(appName)}</span></div>
       <h2>${esc(app.name || appName)}${launchLink(app, 'inline')}</h2>
@@ -390,7 +403,7 @@
       try {
         await api('/v1/apps/' + encodeURIComponent(appName) + '/tokens', { method: 'DELETE' });
         await refreshHub();
-        viewApp(appName);
+        if (ticket === nav) viewApp(appName);
       } catch (err) { const st = $('#tokst'); st.className = 'status err'; st.textContent = err.message; }
     });
     $('#show-del').addEventListener('change', (e) => {
@@ -427,6 +440,7 @@
       } catch (err) {
         sections.push('<div class="card"><div class="label">' + esc(collection) + '</div><div class="status err">' + esc(err.message) + '</div></div>');
       }
+      if (ticket !== nav) return;
     }
     holder.innerHTML = sections.join('');
     holder.querySelectorAll('tr.row').forEach((tr) =>
@@ -435,19 +449,24 @@
 
   async function viewArtifact(appName, collection, id) {
     const base = '/v1/apps/' + encodeURIComponent(appName) + '/' + encodeURIComponent(collection) + '/' + encodeURIComponent(id);
+    const ticket = ++nav;
     let record = null, gone = null;
     try {
       record = await api(base);
     } catch (err) {
       if (err.status === 410 && err.body && err.body.artifact) gone = err.body.artifact;
       else {
-        main.innerHTML = '<div class="status err">' + esc(err.message) + '</div>';
+        if (ticket !== nav) return;
+        main.innerHTML = '<div class="crumbs"><a href="#" id="back">' + esc(appName) + '</a></div>' +
+          '<div class="status err">' + esc(err.message) + '</div>';
+        $('#back').addEventListener('click', (e) => { e.preventDefault(); viewApp(appName); });
         return;
       }
     }
     const meta = record || gone;
     let history = [];
     try { history = (await api(base + '/history')).revisions; } catch { /* optional */ }
+    if (ticket !== nav) return;
 
     const metaRow = (label, value) =>
       '<div><div class="label">' + label + '</div><div class="val">' + value + '</div></div>';
@@ -511,24 +530,40 @@
         try {
           await api(base + '?baseRevision=' + meta.revision, { method: 'DELETE' });
           await refreshHub();
-          viewApp(appName);
+          if (ticket === nav) viewApp(appName);
         } catch (err) { const st = $('#st'); st.className = 'status err'; st.textContent = err.message; }
       });
     }
-    main.querySelectorAll('[data-restore]').forEach((btn) =>
+    const restoreButtons = main.querySelectorAll('[data-restore]');
+    const setRestoring = (busy) => restoreButtons.forEach((b) => { b.disabled = busy; });
+    restoreButtons.forEach((btn) =>
       btn.addEventListener('click', async () => {
+        setRestoring(true);
         try {
           const old = await api(base + '/history/' + btn.dataset.restore);
+          // Based on the revision on screen, so a newer push is never
+          // overwritten without being seen.
           await api(base, {
             method: 'PUT',
             body: JSON.stringify({
               title: old.title, payload: old.payload, encryption: old.encryption,
-              baseRevision: 0, force: true,
+              baseRevision: meta.revision,
             }),
           });
           await refreshHub();
-          viewArtifact(appName, collection, id);
-        } catch (err) { const st = $('#st'); st.className = 'status err'; st.textContent = err.message; }
+          if (ticket === nav) viewArtifact(appName, collection, id);
+        } catch (err) {
+          if (ticket !== nav) return;
+          setRestoring(false);
+          const st = $('#st');
+          st.className = 'status err';
+          if (err.status === 409 && err.body && err.body.remote) {
+            st.innerHTML = 'This artifact changed after you opened it (now r' + esc(err.body.remote.revision) +
+              '), so nothing was restored. <button class="quiet" id="reload">Reload</button>';
+            $('#reload').addEventListener('click', () => viewArtifact(appName, collection, id));
+          } else st.textContent = err.message;
+          st.scrollIntoView({ block: 'nearest' });
+        }
       }));
   }
 

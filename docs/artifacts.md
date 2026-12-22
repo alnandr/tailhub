@@ -129,14 +129,18 @@ Tailhub adds retained history so even a wrong forced overwrite is recoverable.
 so other devices observe the deletion instead of re-uploading stale data. A
 deleted artifact answers `410 Gone` (with metadata), is hidden from lists
 unless `?includeDeleted=1`, and can be resurrected by pushing with
-`baseRevision` equal to the tombstone revision.
+`baseRevision` equal to the tombstone revision. Bundle import replays
+tombstones only when asked (`deletions: true`; see the
+[API reference](api.md#bundles-whole-app-export--import)).
 
 ## History
 
 After every accepted write the hub copies the full record to
 `.history/<id>/r<revision>.json` and prunes to `historyKeep`. History powers
 the console's per-revision **Restore** (which pushes the old payload as a new
-revision) and gives every private app rollback without writing any code.
+revision) and gives every private app rollback without writing any code. Its
+**Compare** button shows what changed since an unencrypted revision, line by
+line.
 
 ## End-to-end encryption
 

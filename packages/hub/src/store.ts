@@ -8,7 +8,8 @@
  *    checks + writes + history updates behave as one logical transaction;
  *  - writes are atomic (temp file + rename), so a crash never leaves a
  *    half-written artifact;
- *  - unparseable files are quarantined (renamed aside), never deleted;
+ *  - unparseable files are quarantined (renamed aside), never deleted; a file
+ *    that merely cannot be read is left alone and the error is reported;
  *  - optimistic concurrency: a push must name the revision it built on
  *    (baseRevision) and is refused with the winning metadata otherwise.
  *
@@ -202,10 +203,18 @@ function parseStoredArtifact(raw: string, file: string): StoredArtifact {
   return value as StoredArtifact;
 }
 
+export type BundleEntry =
+  | Omit<PutArtifactInput, 'app'>
+  | { deletion: true; collection: string; id: string; baseRevision?: number };
+
 export class ArtifactStore {
   private tail: Promise<void> = Promise.resolve();
 
-  constructor(private readonly dataDir: string) {}
+  constructor(
+    private readonly dataDir: string,
+    /** Told about every accepted revision, tombstones included. */
+    private readonly onChange?: (change: ArtifactMeta) => void
+  ) {}
 
   /**
    * Store-wide asynchronous mutex. Reads share the queue too, so a bundle
@@ -269,6 +278,28 @@ export class ArtifactStore {
     return record;
   }
 
+  /**
+   * For bulk reads. Returns null for a file that is gone or that failed to
+   * parse (and was quarantined). Read errors propagate: a file the hub cannot
+   * read right now (permissions, too many open files) is not corrupt.
+   */
+  private async readRecordFile(file: string): Promise<StoredArtifact | null> {
+    let raw: string;
+    try {
+      raw = await fs.readFile(file, 'utf8');
+    } catch (error) {
+      if (isNotFound(error)) return null;
+      throw error;
+    }
+    try {
+      return parseStoredArtifact(raw, file);
+    } catch (error) {
+      await quarantineFile(file).catch(() => undefined);
+      console.error('tailhub: quarantined corrupt artifact', path.basename(file), error);
+      return null;
+    }
+  }
+
   private async writeHistoryUnlocked(record: StoredArtifact, historyKeep: number): Promise<void> {
     if (historyKeep <= 0) return;
     const dir = this.historyDirFor(record.app, record.collection, record.id);
@@ -291,10 +322,25 @@ export class ArtifactStore {
     }
   }
 
+  /** Highest revision number on disk in an artifact's history, or 0. */
+  private async lastRetainedRevision(app: string, collection: string, id: string): Promise<number> {
+    let names: string[];
+    try {
+      names = await fs.readdir(this.historyDirFor(app, collection, id));
+    } catch (error) {
+      if (isNotFound(error)) return 0;
+      throw error;
+    }
+    return names
+      .filter((n) => HISTORY_FILE_PATTERN.test(n))
+      .reduce((highest, name) => Math.max(highest, Number(name.slice(1, 10))), 0);
+  }
+
   private async listUnlocked(
     app: string,
     collection: string,
-    includeDeleted: boolean
+    includeDeleted: boolean,
+    onUnreadable: 'throw' | 'skip' = 'throw'
   ): Promise<ArtifactMeta[]> {
     const dir = this.collectionDir(app, collection);
     let names: string[];
@@ -308,13 +354,16 @@ export class ArtifactStore {
     for (const name of names) {
       if (name.startsWith('.') || !name.endsWith('.json')) continue;
       const file = path.join(dir, name);
+      let record: StoredArtifact | null;
       try {
-        const record = parseStoredArtifact(await fs.readFile(file, 'utf8'), file);
-        if (record.deleted && !includeDeleted) continue;
-        metas.push(toMeta(record));
-      } catch {
-        await quarantineFile(file).catch(() => undefined);
+        record = await this.readRecordFile(file);
+      } catch (error) {
+        if (onUnreadable === 'throw') throw error;
+        console.error('tailhub: could not read artifact', name, error);
+        continue;
       }
+      if (!record || (record.deleted && !includeDeleted)) continue;
+      metas.push(toMeta(record));
     }
     metas.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     return metas;
@@ -364,6 +413,12 @@ export class ArtifactStore {
       };
     }
 
+    // A quarantined current record leaves its history behind. Numbering must
+    // continue from there, or pruning would drop the newest write as "oldest".
+    const previousRevision =
+      existing?.revision ??
+      (await this.lastRetainedRevision(input.app, input.collection, input.id));
+
     const now = new Date().toISOString();
     const record: StoredArtifact = {
       format: 'tailhub-artifact',
@@ -372,7 +427,7 @@ export class ArtifactStore {
       collection: input.collection,
       id: input.id,
       title: input.title.trim() || 'Untitled',
-      revision: (existing?.revision ?? 0) + 1,
+      revision: previousRevision + 1,
       updatedAt: input.updatedAt?.trim() || now,
       receivedAt: now,
       deviceId: context.deviceId,
@@ -386,6 +441,7 @@ export class ArtifactStore {
     };
 
     await atomicWriteJson(this.currentPath(input.app, input.collection, input.id), record);
+    this.onChange?.(toMeta(record));
     await this.writeHistoryUnlocked(record, limits.historyKeep);
     return { ok: true, record, created: !existing || existing.deleted };
   }
@@ -412,6 +468,48 @@ export class ArtifactStore {
     return this.withLock(() => this.putUnlocked(input, context, limits));
   }
 
+  private async removeUnlocked(
+    app: string,
+    collection: string,
+    id: string,
+    context: WriteContext & { baseRevision?: number },
+    limits: CollectionLimits
+  ): Promise<RemoveArtifactResult> {
+    const existing = await this.readCurrentUnlocked(app, collection, id);
+    if (!existing || existing.deleted) return { ok: false, reason: 'not-found' };
+    if (context.force !== true && context.baseRevision !== existing.revision) {
+      return {
+        ok: false,
+        reason: 'conflict',
+        remote: toMeta(existing),
+        message: `Hub revision ${existing.revision} does not match base revision ${context.baseRevision ?? 0}.`,
+      };
+    }
+    const now = new Date().toISOString();
+    const tombstone: StoredArtifact = {
+      format: 'tailhub-artifact',
+      version: 1,
+      app,
+      collection,
+      id,
+      title: existing.title,
+      revision: existing.revision + 1,
+      updatedAt: now,
+      receivedAt: now,
+      deviceId: context.deviceId,
+      deviceName: context.deviceName,
+      tailscaleUser: context.tailscaleUser,
+      hash: null,
+      bytes: 0,
+      deleted: true,
+      encryption: null,
+    };
+    await atomicWriteJson(this.currentPath(app, collection, id), tombstone);
+    this.onChange?.(toMeta(tombstone));
+    await this.writeHistoryUnlocked(tombstone, limits.historyKeep);
+    return { ok: true, record: tombstone };
+  }
+
   async remove(
     app: string,
     collection: string,
@@ -419,40 +517,7 @@ export class ArtifactStore {
     context: WriteContext & { baseRevision?: number },
     limits: CollectionLimits
   ): Promise<RemoveArtifactResult> {
-    return this.withLock(async () => {
-      const existing = await this.readCurrentUnlocked(app, collection, id);
-      if (!existing || existing.deleted) return { ok: false, reason: 'not-found' };
-      if (context.force !== true && context.baseRevision !== existing.revision) {
-        return {
-          ok: false,
-          reason: 'conflict',
-          remote: toMeta(existing),
-          message: `Hub revision ${existing.revision} does not match base revision ${context.baseRevision ?? 0}.`,
-        };
-      }
-      const now = new Date().toISOString();
-      const tombstone: StoredArtifact = {
-        format: 'tailhub-artifact',
-        version: 1,
-        app,
-        collection,
-        id,
-        title: existing.title,
-        revision: existing.revision + 1,
-        updatedAt: now,
-        receivedAt: now,
-        deviceId: context.deviceId,
-        deviceName: context.deviceName,
-        tailscaleUser: context.tailscaleUser,
-        hash: null,
-        bytes: 0,
-        deleted: true,
-        encryption: null,
-      };
-      await atomicWriteJson(this.currentPath(app, collection, id), tombstone);
-      await this.writeHistoryUnlocked(tombstone, limits.historyKeep);
-      return { ok: true, record: tombstone };
-    });
+    return this.withLock(() => this.removeUnlocked(app, collection, id, context, limits));
   }
 
   async history(app: string, collection: string, id: string): Promise<ArtifactMeta[]> {
@@ -467,14 +532,8 @@ export class ArtifactStore {
       }
       const metas: ArtifactMeta[] = [];
       for (const name of names.filter((n) => HISTORY_FILE_PATTERN.test(n)).sort().reverse()) {
-        const file = path.join(dir, name);
-        let record: StoredArtifact;
-        try {
-          record = parseStoredArtifact(await fs.readFile(file, 'utf8'), file);
-        } catch {
-          await quarantineFile(file).catch(() => undefined);
-          continue;
-        }
+        const record = await this.readRecordFile(path.join(dir, name));
+        if (!record) continue;
         assertSameId(record, id);
         metas.push(toMeta(record));
       }
@@ -543,30 +602,43 @@ export class ArtifactStore {
   }
 
   /**
-   * Bulk import. Each entry goes through the same revision checks as a single
-   * push (or force). Tombstone entries are not replayed in v1 — the HTTP
-   * layer skips them and reports them in `skipped` before they reach this
-   * method, so deletions do not propagate through bundle import.
+   * Bulk import, in bundle order. Each entry goes through the same revision
+   * checks as a single push or delete (or force). The HTTP layer only passes
+   * deletions on when the importer asked for them; one with nothing live to
+   * delete is reported in `missing`.
    */
   async putBundle(
     app: string,
-    entries: Array<Omit<PutArtifactInput, 'app'>>,
+    entries: BundleEntry[],
     context: WriteContext,
     limitsFor: (collection: string) => CollectionLimits
-  ): Promise<{ written: number; conflicts: string[] }> {
+  ): Promise<{ written: number; deleted: number; missing: string[]; conflicts: string[] }> {
     return this.withLock(async () => {
       let written = 0;
+      let deleted = 0;
+      const missing: string[] = [];
       const conflicts: string[] = [];
       for (const entry of entries) {
-        const result = await this.putUnlocked(
-          { ...entry, app },
-          context,
-          limitsFor(entry.collection)
-        );
-        if (result.ok) written += 1;
-        else conflicts.push(`${entry.collection}/${entry.id}: ${result.message}`);
+        const name = `${entry.collection}/${entry.id}`;
+        const limits = limitsFor(entry.collection);
+        if ('deletion' in entry) {
+          const result = await this.removeUnlocked(
+            app,
+            entry.collection,
+            entry.id,
+            { ...context, baseRevision: entry.baseRevision },
+            limits
+          );
+          if (result.ok) deleted += 1;
+          else if (result.reason === 'not-found') missing.push(name);
+          else conflicts.push(`${name}: ${result.message}`);
+        } else {
+          const result = await this.putUnlocked({ ...entry, app }, context, limits);
+          if (result.ok) written += 1;
+          else conflicts.push(`${name}: ${result.message}`);
+        }
       }
-      return { written, conflicts };
+      return { written, deleted, missing, conflicts };
     });
   }
 
@@ -597,7 +669,7 @@ export class ArtifactStore {
           if (!isNotFound(error)) throw error;
         }
         for (const collection of collections) {
-          count += (await this.listUnlocked(appName, collection, false)).length;
+          count += (await this.listUnlocked(appName, collection, false, 'skip')).length;
         }
       }
       return count;

@@ -1,5 +1,5 @@
 // Minimal offline shell: cache the app + SDK, network-first so updates land.
-const CACHE = 'tailnotes-v2';
+const CACHE = 'tailnotes-v3';
 const SHELL = ['.', 'index.html', 'manifest.webmanifest', '/sdk/tailhub-client.js', '/sdk/index.js', '/sdk/browser.js', '/sdk/crypto.js'];
 
 self.addEventListener('install', (event) => {

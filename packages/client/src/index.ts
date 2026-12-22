@@ -101,6 +101,16 @@ export type ArtifactBundle = {
   artifacts: ArtifactRecord[];
 };
 
+export type BundleResult = {
+  ok: boolean;
+  written: number;
+  /** Tombstones applied; absent from hubs that cannot replay them. */
+  deleted?: number;
+  conflicts: string[];
+  /** Tombstones left unapplied (not asked for, or nothing to delete). */
+  skipped?: string[];
+};
+
 export type PushResult = {
   ok: true;
   created: boolean;
@@ -111,6 +121,24 @@ export type PushResult = {
 export type PullResult =
   | { notModified: true }
   | { notModified: false; record: ArtifactRecord; etag: string | null };
+
+export type WatchOptions = {
+  /** An artifact gained a revision (`deleted: true` for a tombstone). */
+  onChange: (change: ArtifactMeta) => void;
+  /**
+   * Called after every (re)connection. Changes made while disconnected are
+   * not replayed, so re-list here.
+   */
+  onConnect?: () => void;
+  /** `willRetry` is false when watching has stopped for good. */
+  onError?: (error: Error, willRetry: boolean) => void;
+  /** Aborting stops watching, like calling the returned function. */
+  signal?: AbortSignal;
+  /** Reconnect backoff; the last entry repeats. */
+  retryDelaysMs?: number[];
+  /** Reconnect after this long with no data (the hub pings every 25s). */
+  idleTimeoutMs?: number;
+};
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -213,6 +241,48 @@ export function suggestHubUrl(port = DEFAULT_HUB_PORT): string | null {
   return `${proto}://${host}:${port}`;
 }
 
+function responseError(status: number, data: unknown): TailhubError {
+  const body = data && typeof data === 'object' ? (data as Record<string, unknown>) : null;
+  const message =
+    body && typeof body.message === 'string'
+      ? body.message
+      : body && typeof body.error === 'string'
+        ? body.error
+        : `Tailhub request failed (${status})`;
+  const remote =
+    body && body.remote && typeof body.remote === 'object'
+      ? (body.remote as ArtifactMeta)
+      : body && body.artifact && typeof body.artifact === 'object'
+        ? (body.artifact as ArtifactMeta)
+        : undefined;
+  return new TailhubError(message, status, data, remote);
+}
+
+/** Read a server-sent event stream, handing each `change` event's data on. */
+async function readEvents(
+  body: ReadableStream<Uint8Array>,
+  onData: () => void,
+  onChange: (data: string) => void
+): Promise<void> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return;
+    onData();
+    buffer += decoder.decode(value, { stream: true });
+    const events = buffer.split('\n\n');
+    buffer = events.pop() ?? '';
+    for (const event of events) {
+      const lines = event.split('\n');
+      if (!lines.includes('event: change')) continue;
+      const data = lines.filter((l) => l.startsWith('data: ')).map((l) => l.slice(6));
+      onChange(data.join('\n'));
+    }
+  }
+}
+
 function normalizeBaseUrl(url: string): string {
   return url.trim().replace(/\/+$/, '');
 }
@@ -305,22 +375,7 @@ export class TailhubClient {
           data = text;
         }
       }
-      if (!res.ok) {
-        const bodyObj = data && typeof data === 'object' ? (data as Record<string, unknown>) : null;
-        const message =
-          bodyObj && typeof bodyObj.message === 'string'
-            ? bodyObj.message
-            : bodyObj && typeof bodyObj.error === 'string'
-              ? bodyObj.error
-              : `Tailhub request failed (${res.status})`;
-        const remote =
-          bodyObj && bodyObj.remote && typeof bodyObj.remote === 'object'
-            ? (bodyObj.remote as ArtifactMeta)
-            : bodyObj && bodyObj.artifact && typeof bodyObj.artifact === 'object'
-              ? (bodyObj.artifact as ArtifactMeta)
-              : undefined;
-        throw new TailhubError(message, res.status, data, remote);
-      }
+      if (!res.ok) throw responseError(res.status, data);
       return { status: res.status, data: data as T, etag };
     } catch (err) {
       if (err instanceof TailhubError || err instanceof TailhubNetworkError) throw err;
@@ -508,6 +563,115 @@ export class TailhubClient {
     });
   }
 
+  // -- Change notifications --------------------------------------------------
+
+  /**
+   * Be told when this app's artifacts change instead of polling. Reconnects on
+   * its own; stops for good on a refused token, an unregistered app, or a hub
+   * too old to have change streams. Returns a function that stops watching.
+   * Needs a `fetch` that streams response bodies (browsers, Node).
+   *
+   * A browser allows only a few connections per plain-HTTP origin, so stop
+   * watching while the page is hidden.
+   */
+  watch(options: WatchOptions): () => void {
+    if (!this.token) {
+      throw new Error('Tailhub: set a token first (app token or hub admin token).');
+    }
+    const delays = options.retryDelaysMs ?? [500, 1_000, 2_000, 5_000, 15_000, 30_000];
+    const idleMs = options.idleTimeoutMs ?? 60_000;
+    let stopped = false;
+    let controller: AbortController | undefined;
+    let wake: (() => void) | undefined;
+    const stop = () => {
+      stopped = true;
+      controller?.abort();
+      wake?.();
+      options.signal?.removeEventListener('abort', stop);
+    };
+    if (options.signal?.aborted) return stop;
+    options.signal?.addEventListener('abort', stop);
+
+    // A throwing callback is the app's bug; it must not end the stream.
+    const report = (error: Error, willRetry: boolean) => {
+      try {
+        options.onError?.(error, willRetry);
+      } catch {
+        // Nowhere left to report it.
+      }
+    };
+    const notify = (callback: () => void) => {
+      if (stopped) return;
+      try {
+        callback();
+      } catch (error) {
+        report(error as Error, true);
+      }
+    };
+
+    const run = async () => {
+      let failures = 0;
+      while (!stopped) {
+        controller = new AbortController();
+        const attempt = controller;
+        let idle: ReturnType<typeof setTimeout> | undefined;
+        const alive = () => {
+          clearTimeout(idle);
+          idle = setTimeout(() => attempt.abort(), idleMs);
+        };
+        let connectedAt = 0;
+        let error: Error;
+        try {
+          alive();
+          const headers: Record<string, string> = { Authorization: `Bearer ${this.token}` };
+          const res = await this.fetchImpl(`${this.baseUrl}${encodePath('v1', 'events', this.app)}`, {
+            headers,
+            signal: attempt.signal,
+          });
+          if (!res.ok) throw responseError(res.status, await res.json().catch(() => null));
+          if (!res.body) {
+            stop();
+            report(new Error('Tailhub: this fetch cannot stream; poll instead.'), false);
+            return;
+          }
+          connectedAt = Date.now();
+          notify(() => options.onConnect?.());
+          await readEvents(res.body, alive, (data) =>
+            notify(() => options.onChange(JSON.parse(data) as ArtifactMeta))
+          );
+          error = new TailhubNetworkError('The change stream closed.');
+        } catch (caught) {
+          error =
+            caught instanceof TailhubError
+              ? caught
+              : new TailhubNetworkError('The change stream was lost.', { cause: caught });
+        } finally {
+          clearTimeout(idle);
+          attempt.abort();
+        }
+        if (stopped) return;
+        if (!isTransientError(error)) {
+          stop();
+          report(error, false);
+          return;
+        }
+        report(error, true);
+        if (connectedAt && Date.now() - connectedAt > 5_000) failures = 0;
+        const delay = delays[Math.min(failures, delays.length - 1)] ?? 30_000;
+        failures += 1;
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, delay);
+          wake = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+      }
+    };
+    void run();
+    return stop;
+  }
+
   // -- Bundles (whole-app export / import) ----------------------------------
 
   async pullBundle(): Promise<ArtifactBundle> {
@@ -523,17 +687,23 @@ export class TailhubClient {
       id: string;
       title?: string;
       updatedAt?: string;
-      payload: unknown;
+      payload?: unknown;
       encryption?: EncryptionMeta | null;
       baseRevision: number;
+      /** A tombstone; applied only with `deletions: true`. */
+      deleted?: boolean;
     }>,
-    options: { force?: boolean } = {}
-  ): Promise<{ ok: boolean; written: number; conflicts: string[] }> {
-    const { data } = await this.request<{ ok: boolean; written: number; conflicts: string[] }>(
+    options: { force?: boolean; deletions?: boolean } = {}
+  ): Promise<BundleResult> {
+    const { data } = await this.request<BundleResult>(
       encodePath('v1', 'apps', this.app, 'bundle'),
       {
         method: 'PUT',
-        body: JSON.stringify({ artifacts, force: options.force === true }),
+        body: JSON.stringify({
+          artifacts,
+          force: options.force === true,
+          deletions: options.deletions === true,
+        }),
       }
     );
     return data;

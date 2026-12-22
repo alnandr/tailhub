@@ -32,6 +32,15 @@ All notable changes to Tailhub. Format follows
 - `TailhubNetworkError` for timeouts and unreachable hubs, and `randomId()` in
   `@tailhub/client/browser`.
 - Docker images for `linux/arm64` as well as `linux/amd64`.
+- Live change notifications: `GET /v1/events/:app` streams revision metadata
+  (never payloads), and `TailhubClient.watch()` consumes it with automatic
+  reconnect. The console and the notes example update as artifacts change; an
+  open note says it changed elsewhere and keeps the text being edited.
+- Bundle import replays tombstones with `deletions: true`
+  (`pushBundle(entries, { deletions: true })`).
+- Console: compare a retained revision with the current one, filter artifacts
+  by title, id or device, and export an app or import it back after a preview
+  of what would be added, overwritten or deleted.
 
 ### Changed
 
@@ -58,6 +67,18 @@ All notable changes to Tailhub. Format follows
 ### Fixed
 
 - `TailhubClient.health()` no longer requires a token.
+- A file that cannot be read (permissions, I/O) is reported as an error instead
+  of being quarantined as corrupt.
+- After a corrupt record is quarantined, revision numbers continue from the
+  retained history instead of restarting at 1 (which let pruning drop the
+  newest write).
+- `/apps/<app>` redirects to `/apps/<app>/`, so a hosted app's relative files
+  load; a malformed request target gets 400 instead of 500.
+- Console: **Restore** no longer overwrites a push made after the page was
+  opened, and a slow response no longer replaces a view you have moved on to.
+- Notes example: saving twice no longer raises a false conflict, text typed
+  while a save is in flight is kept, leaving an edited note asks first, a failed
+  "Load theirs" keeps the editor, and a leading newline survives reopening.
 - `tailhub apptoken` refuses to exceed the 50-token cap instead of writing a
   manifest the hub then ignores.
 - Hosted app files can no longer follow a symlink out of `www/`.
@@ -87,6 +108,8 @@ All notable changes to Tailhub. Format follows
 
 ### Security
 
+- Bundle import enforces each collection's encryption policy, so plaintext can
+  no longer be written into a collection that requires encryption.
 - On Linux and macOS the data dir is `0700` and every file the hub writes is
   `0600`; existing data dirs and loose token files are tightened at startup.
   `start-hub.sh` and the systemd unit keep logs (which can contain a freshly

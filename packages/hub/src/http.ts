@@ -17,6 +17,7 @@
  *   DEL  /v1/apps/:app/:collection/:id                 tombstone
  *   GET  /v1/apps/:app/:collection/:id/history         retained revisions
  *   GET  /v1/apps/:app/:collection/:id/history/:rev    one retained revision
+ *   GET  /v1/events/:app                               change stream (SSE)
  *   GET  /                                             admin console
  *   GET  /sdk/tailhub-client.js                        browser SDK (+ modules)
  *   GET  /apps/:app/*                                  app static files (www: true)
@@ -27,6 +28,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { authenticate, extractToken, sha256Hex, type AuthResult } from './auth.js';
+import { ChangeFeed } from './events.js';
 import { isValidAppName, isValidArtifactId, isValidCollectionName } from './ids.js';
 import {
   deleteManifest,
@@ -37,6 +39,7 @@ import {
   validateManifest,
   wwwDir,
   type AppManifest,
+  type CollectionPolicy,
 } from './manifests.js';
 import { NO_FRAMING_HEADERS, serveFile, serveStaticTree } from './static.js';
 import {
@@ -46,7 +49,7 @@ import {
   toMeta,
   type CollectionLimits,
   type EncryptionMeta,
-  type PutArtifactInput,
+  type BundleEntry,
   type StoredArtifact,
   type WriteContext,
 } from './store.js';
@@ -66,6 +69,8 @@ export type HubOptions = {
   quiet?: boolean;
   /** How long close() lets in-flight requests finish before cutting them off. */
   shutdownGraceMs?: number;
+  /** Keep-alive interval on change streams. */
+  eventHeartbeatMs?: number;
 };
 
 export type Hub = {
@@ -81,6 +86,7 @@ const HEADERS_TIMEOUT_MS = 30_000;
 /** Generous enough for a max-size (25 MiB) upload from a phone on a slow link. */
 const REQUEST_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_SHUTDOWN_GRACE_MS = 3_000;
+const DEFAULT_EVENT_HEARTBEAT_MS = 25_000;
 
 class HttpProblem extends Error {
   constructor(
@@ -206,6 +212,29 @@ function validateEncryptionMeta(value: unknown): EncryptionMeta | null {
   };
 }
 
+function assertEncryptionPolicy(
+  policy: CollectionPolicy,
+  collection: string,
+  encryption: EncryptionMeta | null,
+  artifact?: string
+): void {
+  const subject = artifact ? ` (bundle entry "${artifact}")` : '';
+  if (policy.encryption === 'required' && !encryption) {
+    throw new HttpProblem(
+      400,
+      'Encryption required',
+      `Collection "${collection}" only accepts end-to-end encrypted payloads${subject}.`
+    );
+  }
+  if (policy.encryption === 'none' && encryption) {
+    throw new HttpProblem(
+      400,
+      'Encryption not allowed',
+      `Collection "${collection}" does not accept encrypted payloads${subject}.`
+    );
+  }
+}
+
 type PushBody = {
   title: string;
   updatedAt?: string;
@@ -267,7 +296,11 @@ export function createHub(options: HubOptions): Hub {
   const trustTailscaleHeaders = options.trustTailscaleHeaders === true;
   const quiet = options.quiet === true;
   const adminTokenHash = sha256Hex(options.adminToken);
-  const store = new ArtifactStore(dataDir);
+  const feed = new ChangeFeed(
+    (app) => loadManifest(dataDir, app),
+    options.eventHeartbeatMs ?? DEFAULT_EVENT_HEARTBEAT_MS
+  );
+  const store = new ArtifactStore(dataDir, (change) => feed.publish(change));
   const bootedAt = Date.now();
 
   function applyCors(req: IncomingMessage, res: ServerResponse): void {
@@ -357,12 +390,14 @@ export function createHub(options: HubOptions): Hub {
           result.manifest.tokens = [...manifest.tokens];
         }
         await saveManifest(dataDir, result.manifest);
+        await feed.revalidate(appName);
         return sendJson(res, 200, { ok: true, app: publicManifest(result.manifest) });
       }
       if (req.method === 'DELETE') {
         requireAdmin(auth);
         const deleted = await deleteManifest(dataDir, appName);
         if (!deleted) throw new HttpProblem(404, 'Not found', `App "${appName}" is not registered.`);
+        await feed.revalidate(appName);
         return sendJson(res, 200, { ok: true, note: 'Manifest removed; stored artifacts were kept on disk.' });
       }
       throw new HttpProblem(405, 'Method not allowed', 'Use GET, PUT, or DELETE.');
@@ -385,6 +420,7 @@ export function createHub(options: HubOptions): Hub {
       const revoked = manifest.tokens?.length ?? 0;
       const updated: AppManifest = { ...manifest, tokens: [] };
       await saveManifest(dataDir, updated);
+      await feed.revalidate(appName);
       return sendJson(res, 200, { ok: true, revoked, app: publicManifest(updated) });
     }
 
@@ -403,7 +439,8 @@ export function createHub(options: HubOptions): Hub {
         if (rawEntries.length === 0) {
           throw new HttpProblem(400, 'Empty bundle', 'Bundle "artifacts" array is empty.');
         }
-        const entries: Array<Omit<PutArtifactInput, 'app'>> = [];
+        const deletions = (body as Record<string, unknown>).deletions === true;
+        const entries: BundleEntry[] = [];
         const skipped: string[] = [];
         for (const rawEntry of rawEntries) {
           if (typeof rawEntry !== 'object' || rawEntry === null) {
@@ -418,10 +455,22 @@ export function createHub(options: HubOptions): Hub {
           if (!isValidArtifactId(id)) {
             throw new HttpProblem(400, 'Invalid bundle entry', `Invalid artifact id "${id}".`);
           }
-          // Tombstones are not replayed by bundle import (v1) — deletions never
-          // propagate implicitly from a backup file.
+          // Deletions never propagate implicitly from a backup file: tombstones
+          // are replayed only when the importer asks with `deletions: true`.
           if (e.deleted === true) {
-            skipped.push(`${collection}/${id}`);
+            if (!deletions) {
+              skipped.push(`${collection}/${id}`);
+              continue;
+            }
+            const baseRevision = Number.isInteger(e.baseRevision) ? (e.baseRevision as number) : undefined;
+            if (!force && baseRevision === undefined) {
+              throw new HttpProblem(
+                400,
+                'Invalid bundle entry',
+                `Deletion of "${collection}/${id}" needs baseRevision (or force).`
+              );
+            }
+            entries.push({ deletion: true, collection, id, baseRevision });
             continue;
           }
           // A raw exported bundle carries "revision", not "baseRevision"; with
@@ -429,6 +478,12 @@ export function createHub(options: HubOptions): Hub {
           const entryValue =
             force && !Number.isInteger(e.baseRevision) ? { ...e, baseRevision: 0 } : e;
           const push = validatePushBody(entryValue);
+          assertEncryptionPolicy(
+            manifest.collections[collection] ?? {},
+            collection,
+            push.encryption,
+            id
+          );
           entries.push({
             collection,
             id,
@@ -443,12 +498,14 @@ export function createHub(options: HubOptions): Hub {
           ...writeContext(req),
           force,
         }, (collection) => limitsFor(manifest, collection));
-        const status = result.conflicts.length > 0 && result.written === 0 ? 409 : 200;
+        const applied = result.written + result.deleted;
+        const status = result.conflicts.length > 0 && applied === 0 ? 409 : 200;
         return sendJson(res, status, {
           ok: result.conflicts.length === 0,
           written: result.written,
+          deleted: result.deleted,
           conflicts: result.conflicts,
-          skipped,
+          skipped: [...skipped, ...result.missing],
         });
       }
       throw new HttpProblem(405, 'Method not allowed', 'Use GET or PUT.');
@@ -471,7 +528,6 @@ export function createHub(options: HubOptions): Hub {
       );
     }
     const limits = limitsFor(manifest, collection);
-    const encryptionPolicy = policy.encryption ?? 'optional';
 
     if (segments.length === 4) {
       if (req.method !== 'GET') throw new HttpProblem(405, 'Method not allowed', 'Use GET.');
@@ -512,20 +568,7 @@ export function createHub(options: HubOptions): Hub {
       }
       if (req.method === 'PUT') {
         const body = validatePushBody(await readJsonBody(req, maxRequestBytes));
-        if (encryptionPolicy === 'required' && !body.encryption) {
-          throw new HttpProblem(
-            400,
-            'Encryption required',
-            `Collection "${collection}" only accepts end-to-end encrypted payloads.`
-          );
-        }
-        if (encryptionPolicy === 'none' && body.encryption) {
-          throw new HttpProblem(
-            400,
-            'Encryption not allowed',
-            `Collection "${collection}" does not accept encrypted payloads.`
-          );
-        }
+        assertEncryptionPolicy(policy, collection, body.encryption);
         const result = await store.put(
           {
             app: appName,
@@ -606,6 +649,28 @@ export function createHub(options: HubOptions): Hub {
     throw new HttpProblem(404, 'Not found', 'Unknown route.');
   }
 
+  async function handleEvents(
+    req: IncomingMessage,
+    res: ServerResponse,
+    appName: string
+  ): Promise<void> {
+    if (!isValidAppName(appName)) {
+      throw new HttpProblem(
+        400,
+        'Invalid app name',
+        'App names are 1-64 chars of lowercase a-z, 0-9, or hyphen.'
+      );
+    }
+    const manifest = await loadManifest(dataDir, appName);
+    requireAuth(req, manifest);
+    if (!manifest) throw new HttpProblem(404, 'Not found', `App "${appName}" is not registered.`);
+    if (feed.full) {
+      throw new HttpProblem(503, 'Unavailable', 'No more change streams can be opened right now.');
+    }
+    const token = extractToken(req);
+    feed.open(appName, res, (current) => authenticate(token, adminTokenHash, current) !== null);
+  }
+
   async function handleApi(
     req: IncomingMessage,
     res: ServerResponse,
@@ -630,14 +695,27 @@ export function createHub(options: HubOptions): Hub {
       const manifests = await listManifests(dataDir);
       return sendJson(res, 200, { apps: manifests.map(publicManifest) });
     }
+    // Outside /v1/apps/:app/ so that no collection name is taken.
+    if (segments[1] === 'events' && segments.length === 3 && req.method === 'GET') {
+      return handleEvents(req, res, segments[2] ?? '');
+    }
     if (segments[1] === 'apps' && segments.length >= 3) {
       return handleArtifactApi(req, res, segments, url);
     }
     throw new HttpProblem(404, 'Not found', 'Unknown route.');
   }
 
+  function parseRequestUrl(target: string): URL {
+    // "//host/path" is protocol-relative: URL would read the first segment as
+    // a hostname and silently route to a different path.
+    if (!target.startsWith('//') && URL.canParse(target, 'http://tailhub.internal')) {
+      return new URL(target, 'http://tailhub.internal');
+    }
+    throw new HttpProblem(400, 'Invalid URL', 'The request URL could not be parsed.');
+  }
+
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const url = new URL(req.url ?? '/', 'http://tailhub.internal');
+    const url = parseRequestUrl(req.url ?? '/');
     const segments = url.pathname
       .split('/')
       .filter(Boolean)
@@ -685,6 +763,13 @@ export function createHub(options: HubOptions): Hub {
         if (isValidAppName(appName)) {
           const manifest = await loadManifest(dataDir, appName);
           if (manifest?.www === true) {
+            // Without the slash, the page's relative links and service worker
+            // would resolve against /apps/ instead of the app.
+            if (segments.length === 2 && !url.pathname.endsWith('/')) {
+              res.writeHead(308, { Location: `/apps/${appName}/${url.search}` });
+              res.end();
+              return;
+            }
             const ok = await serveStaticTree(res, wwwDir(dataDir, appName), segments.slice(2).join('/'));
             if (ok) return;
           }
@@ -753,6 +838,8 @@ export function createHub(options: HubOptions): Hub {
     },
     close() {
       closing ??= new Promise<void>((resolve, reject) => {
+        // Change streams never finish on their own; end them first.
+        feed.close();
         const force = setTimeout(() => server.closeAllConnections(), shutdownGraceMs);
         force.unref();
         server.close((error) => {

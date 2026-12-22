@@ -618,6 +618,106 @@ describe('bundles', () => {
   });
 });
 
+describe('bundle tombstone replay', () => {
+  const push = (id: string, baseRevision: number) =>
+    jfetch(`/v1/apps/notes/notes/${id}`, {
+      method: 'PUT',
+      token: APP_TOKEN,
+      body: JSON.stringify({ title: id, payload: {}, baseRevision }),
+    });
+  const get = (id: string) => jfetch(`/v1/apps/notes/notes/${id}`, { token: APP_TOKEN });
+  const importBundle = (body: Record<string, unknown>) =>
+    jfetch('/v1/apps/notes/bundle', { method: 'PUT', token: APP_TOKEN, body: JSON.stringify(body) });
+  const gone = (id: string, baseRevision?: number) => ({
+    collection: 'notes',
+    id,
+    deleted: true,
+    baseRevision,
+  });
+
+  it('deletes only when asked to', async () => {
+    await push('keep-or-drop', 0);
+    const ignored = await importBundle({ artifacts: [gone('keep-or-drop', 1)] });
+    assert.deepEqual(ignored.body.skipped, ['notes/keep-or-drop']);
+    assert.equal((await get('keep-or-drop')).status, 200);
+
+    const replayed = await importBundle({ artifacts: [gone('keep-or-drop', 1)], deletions: true });
+    assert.equal(replayed.status, 200);
+    assert.equal(replayed.body.deleted, 1);
+    assert.equal(replayed.body.written, 0);
+    assert.equal((await get('keep-or-drop')).status, 410);
+  });
+
+  it('will not delete a newer revision without force', async () => {
+    await push('moved-on', 0);
+    await push('moved-on', 1);
+    const stale = await importBundle({ artifacts: [gone('moved-on', 1)], deletions: true });
+    assert.equal(stale.status, 409);
+    assert.match(stale.body.conflicts[0], /^notes\/moved-on: /);
+    assert.equal((await get('moved-on')).status, 200);
+
+    const forced = await importBundle({ artifacts: [gone('moved-on')], deletions: true, force: true });
+    assert.equal(forced.body.deleted, 1);
+    assert.equal((await get('moved-on')).status, 410);
+  });
+
+  it('reports tombstones with nothing to delete', async () => {
+    const res = await importBundle({
+      artifacts: [gone('never-was', 3)],
+      deletions: true,
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.deleted, 0);
+    assert.deepEqual(res.body.skipped, ['notes/never-was']);
+    assert.equal((await get('never-was')).status, 404);
+  });
+
+  it('rejects the whole import when a deletion has no base revision', async () => {
+    const res = await importBundle({
+      artifacts: [{ collection: 'notes', id: 'not-written', payload: {}, baseRevision: 0 }, gone('x')],
+      deletions: true,
+    });
+    assert.equal(res.status, 400);
+    assert.equal((await get('not-written')).status, 404);
+  });
+});
+
+describe('bundle encryption policy', () => {
+  const envelope = {
+    v: 1,
+    algo: 'AES-GCM-256',
+    kdf: 'PBKDF2-SHA-256',
+    iterations: 310000,
+    salt: 'c2FsdA==',
+    iv: 'aXY=',
+  };
+
+  for (const [collection, encryption, label] of [
+    ['sealed', null, 'Encryption required'],
+    ['plain', envelope, 'Encryption not allowed'],
+  ] as const) {
+    it(`refuses the whole import when "${collection}" would be violated`, async () => {
+      const res = await jfetch('/v1/apps/notes/bundle', {
+        method: 'PUT',
+        token: APP_TOKEN,
+        body: JSON.stringify({
+          force: true,
+          artifacts: [
+            { collection: 'notes', id: `before-${collection}`, payload: {} },
+            { collection, id: 'smuggled', payload: 'x', encryption },
+          ],
+        }),
+      });
+      assert.equal(res.status, 400);
+      assert.equal(res.body.error, label);
+      assert.match(res.body.message, /smuggled/);
+      for (const path of [`notes/before-${collection}`, `${collection}/smuggled`]) {
+        assert.equal((await jfetch(`/v1/apps/notes/${path}`, { token: APP_TOKEN })).status, 404);
+      }
+    });
+  }
+});
+
 describe('static app hosting', () => {
   it('serves files for www apps and blocks traversal', async () => {
     const www = path.join(dataDir, 'apps', 'notes', 'www');
@@ -655,6 +755,22 @@ describe('static app hosting', () => {
     // Apps without www stay unhosted.
     const none = await fetch(`${base}/apps/unknown-app/`);
     assert.equal(none.status, 404);
+  });
+
+  it('redirects the app root to a trailing slash so relative URLs resolve', async () => {
+    const res = await fetch(`${base}/apps/notes?from=home`, { redirect: 'manual' });
+    assert.equal(res.status, 308);
+    assert.equal(res.headers.get('location'), '/apps/notes/?from=home');
+    const unhosted = await fetch(`${base}/apps/unknown-app`, { redirect: 'manual' });
+    assert.equal(unhosted.status, 404);
+  });
+
+  it('answers 400, not 500, to a malformed request target', async () => {
+    for (const target of ['//', '//v1/hub', 'http://[']) {
+      const res = await rawGet(target);
+      assert.equal(res.status, 400, target);
+      assert.match(res.body, /Invalid URL/, target);
+    }
   });
 
   it('does not follow a symlink that escapes www', async (t) => {

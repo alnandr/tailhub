@@ -23,6 +23,10 @@ await hub.push('notes', id, { payload: { body }, baseRevision: 0, title: 'Grocer
 const result = await hub.pull('notes', id, { etag: lastEtag });
 if (!result.notModified) render(result.record);
 
+// or be told when something changes. Events are not replayed, so list again
+// after every reconnect. Call stop() when done or while the page is hidden.
+const stop = hub.watch({ onConnect: refresh, onChange: refresh });
+
 // end-to-end encrypted (hub sees ciphertext only), bound to this artifact
 const context = { app: 'notes', collection: 'notes', id };
 const sealed = await sealPayload({ body }, passphrase, context);
@@ -33,7 +37,7 @@ if (!pulled.notModified) await openPayload(pulled.record, passphrase, { context 
 
 Entry points:
 
-- `@tailhub/client` — `TailhubClient` (push/pull/list/history/restore/bundles),
+- `@tailhub/client` — `TailhubClient` (push/pull/list/history/restore/bundles/watch),
   `TailhubError` with conflict metadata, retry helpers, token utilities
 - `@tailhub/client/crypto` — `sealPayload`/`openPayload` passphrase E2E
   encryption (PBKDF2 + AES-256-GCM). Pass `{ app, collection, id }` to bind

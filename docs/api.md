@@ -36,6 +36,9 @@ Status codes beyond the route-specific ones below:
 | `422` | `Corrupt artifact`: the stored file could not be parsed; it has been quarantined (renamed `*.corrupt-*`), never deleted. |
 | `500` | Unexpected server error. The body is always the generic `Unexpected server error.`; details go to the hub's log only. |
 
+A request target that is not a valid URL path (for example one starting with
+`//`) gets `400 Invalid URL`.
+
 `GET` routes for the console, SDK, hosted app files, and `/health` also answer
 `HEAD`.
 
@@ -59,7 +62,7 @@ Status codes beyond the route-specific ones below:
 | `PUT /v1/apps/:app` | admin | Register/replace the manifest. Body: manifest JSON. Omitting `tokens` keeps the digests already on disk; sending `tokens` (including `[]`) replaces them. |
 | `DELETE /v1/apps/:app` | admin | Unregister; stored artifacts are kept on disk. |
 | `DELETE /v1/apps/:app/tokens` | admin | Revoke every app token for the app; the rest of the manifest is kept. Response: `{ ok, revoked, app }`. (Only `DELETE` is routed here, so a collection named `tokens` still lists normally.) |
-| `GET /apps/:app/*` | none | Static app files when the manifest sets `www: true`. |
+| `GET /apps/:app/*` | none | Static app files when the manifest sets `www: true`. `/apps/:app` redirects (`308`) to `/apps/:app/` so relative links resolve. |
 
 ### Artifacts
 
@@ -95,12 +98,59 @@ is an ISO 8601 date-time no more than 24 hours ahead of the hub's clock, and
 is stored in UTC; otherwise the hub's receive time is used, so a client cannot
 pin entries to the top of a list with an arbitrary string.
 
+### Change notifications
+
+| Route | Auth | Description |
+|---|---|---|
+| `GET /v1/events/:app` | admin or app | [Server-sent events](https://html.spec.whatwg.org/multipage/server-sent-events.html) announcing each new revision in the app. |
+
+Each push, delete, restore, or bundle entry sends one event. Its data is the
+artifact's metadata, as in a list response; **payloads are never sent**:
+
+```
+event: change
+data: {"app":"notes","collection":"notes","id":"n1","revision":3,"deleted":false,...}
+```
+
+Lines starting with `:` are keep-alives (on connect, then every 25 s). Events
+are **not replayed**: list after every (re)connection to pick up what you
+missed. The hub closes a stream when its token is revoked, the app is
+unregistered, or the hub shuts down, and answers `503` while 100 streams are
+already open.
+
+The route needs the `Authorization` header, which `EventSource` cannot send, so
+use `watch()` from the SDK or read the `fetch` response body yourself:
+
+```js
+const stop = hub.watch({
+  onConnect: () => refresh(),           // also covers anything missed
+  onChange: (meta) => refresh(meta.id), // meta.deleted marks a tombstone
+  onError: (error, willRetry) => { if (!willRetry) startPolling(); },
+});
+```
+
+`watch()` reconnects with backoff and gives up only on a permanent refusal
+(`401`, `403`, `404`, including hubs older than this route) or a `fetch` that
+cannot stream. Over plain HTTP a browser allows about six connections per
+origin, so stop watching while a page is hidden.
+
 ### Bundles (whole-app export / import)
 
 | Route | Auth | Description |
 |---|---|---|
 | `GET /v1/apps/:app/bundle` | admin or app | `{ format: "tailhub-bundle", version: 1, app, exportedAt, artifacts: [...] }` — tombstones included. |
-| `PUT /v1/apps/:app/bundle` | admin or app | `{ artifacts: [...], force? }`. Each entry is revision-checked like a push; with `force`, raw exported records import as-is (disaster restore). Tombstone entries are skipped and listed in `skipped`. Response: `{ ok, written, conflicts, skipped }` (`409` when everything conflicted). |
+| `PUT /v1/apps/:app/bundle` | admin or app | `{ artifacts: [...], force?, deletions? }`. Each entry is revision-checked like a push; with `force`, raw exported records import as-is (disaster restore). Response: `{ ok, written, deleted, conflicts, skipped }` (`409` when everything conflicted). |
+
+A collection's encryption policy applies to imports too. An invalid entry
+rejects the whole bundle before anything is written; revision conflicts are
+per entry.
+
+**Tombstones** (`"deleted": true`) are skipped by default and listed in
+`skipped`, so a backup never deletes anything unasked. With `deletions: true`
+they delete the matching live artifact, in bundle order, under the same rule as
+`DELETE`: `baseRevision` must match, unless `force`. **With `force`, an old
+export's tombstone deletes the artifact even if it was recreated since.** A
+tombstone with nothing live to delete is listed in `skipped`.
 
 ## Conventions
 

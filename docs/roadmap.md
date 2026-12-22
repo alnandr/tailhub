@@ -32,8 +32,8 @@ Deliverability first — making a hub trivial to install and keep running:
 - [x] Docker image build + Tailscale-sidecar compose deployment ([docs](docker.md))
 - [x] Start-at-login installers for macOS (launchd), Linux (systemd), and
       Windows (Scheduled Task)
-- [ ] Change notifications (SSE) instead of polling
-- [ ] Tombstone replay through bundle import
+- [x] Change notifications (SSE) instead of polling
+- [x] Tombstone replay through bundle import (opt-in)
 - [ ] Per-user attribution → access rules based on Tailscale identity
 - [ ] `tsnet`-style embedding so the hub can join the tailnet as its own node
 - [ ] Swift/Kotlin client kits

@@ -124,6 +124,8 @@
   let notes = [];        // ArtifactMeta[] from the hub
   let editing = null;    // { id, title, body, revision, encrypted }
   let conflict = null;   // remote meta on 409
+  let view = 'list';     // 'list' | 'editor' | 'settings'
+  let nav = 0;           // bumped on navigation so late responses are dropped
 
   function client() { return sync.createClient(); }
   // Binds sealed notes to their address so the hub cannot swap ciphertexts.
@@ -136,8 +138,23 @@
     </header>`;
   }
   function bindHead() {
-    document.getElementById('gear').addEventListener('click', renderSettings);
+    document.getElementById('gear').addEventListener('click', () => {
+      if (mayLeave()) renderSettings();
+    });
   }
+  const readForm = () => ({
+    title: document.getElementById('title').value,
+    body: document.getElementById('body').value,
+  });
+  function hasUnsavedEdits() {
+    if (view !== 'editor') return false;
+    const form = readForm();
+    return form.title !== editing.savedTitle || form.body !== editing.savedBody;
+  }
+  const mayLeave = () => !hasUnsavedEdits() || confirm('Discard the changes you have not saved?');
+  window.addEventListener('beforeunload', (event) => {
+    if (hasUnsavedEdits()) event.preventDefault();
+  });
   function setStatus(text, isError) {
     const el = document.getElementById('status');
     if (!el) return;
@@ -145,9 +162,73 @@
     el.className = 'status' + (isError ? ' err' : '');
   }
 
+  // ---- Live updates ----------------------------------------------------------
+
+  let stopWatching = null;
+  let refreshTimer = 0;
+  // Without change events (older hub, no token) the app works as before.
+  function startWatching() {
+    stopWatching?.();
+    stopWatching = null;
+    if (!sync.getToken() || document.hidden) return;
+    const changed = () => {
+      clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(refresh, 200);
+    };
+    stopWatching = client().watch({ onChange: changed, onConnect: changed });
+  }
+  // Release the connection in background tabs; reconnecting re-lists.
+  document.addEventListener('visibilitychange', startWatching);
+
+  async function refresh() {
+    if (view === 'settings') return;
+    const ticket = nav;
+    let listed;
+    try {
+      listed = await client().list('notes', { includeDeleted: true });
+    } catch {
+      return;
+    }
+    if (ticket !== nav) return;
+    if (view === 'editor') {
+      editing.remote = listed.find((n) => n.id === editing.id);
+      showRemoteNotice();
+      return;
+    }
+    const live = listed.filter((n) => !n.deleted);
+    const signature = (list) => list.map((n) => n.id + '@' + n.revision).join();
+    if (signature(live) === signature(notes)) return;
+    notes = live;
+    sync.recordOk('list');
+    const focused = document.activeElement?.dataset.id;
+    renderList();
+    if (focused) app.querySelector(`[data-id="${CSS.escape(focused)}"]`)?.focus();
+  }
+
+  // Only ever adds a notice: the text being edited is left exactly as it is.
+  function showRemoteNotice() {
+    document.getElementById('remote')?.remove();
+    const { remote, revision, saving, id } = editing;
+    if (conflict || saving || !remote || remote.revision <= revision) return;
+    const banner = document.createElement('div');
+    banner.className = 'banner';
+    banner.id = 'remote';
+    banner.innerHTML = remote.deleted
+      ? '<b>This note was deleted on another device.</b>'
+      : `<b>This note changed on another device.</b><br>
+        The hub now has r${esc(remote.revision)}${remote.deviceName ? ' from ' + esc(remote.deviceName) : ''}.
+        <div class="bar"><button class="plain" id="reload">Load theirs</button></div>`;
+    app.querySelector('.editor').before(banner);
+    banner.querySelector('#reload')?.addEventListener('click', () => {
+      if (mayLeave()) openNote(id);
+    });
+  }
+
   // ---- Views ----------------------------------------------------------------
 
   function renderSettings(message) {
+    nav += 1;
+    view = 'settings';
     app.innerHTML = `${head('on your tailnet')}
       <div class="settings">
         <label>App token</label>
@@ -171,17 +252,22 @@
       sync.setToken(document.getElementById('tok').value);
       sync.setDeviceName(document.getElementById('dev').value);
       passphrase = document.getElementById('pass').value;
+      startWatching();
       loadList();
     });
   }
 
   async function loadList() {
     if (!sync.getToken()) return renderSettings();
+    const ticket = ++nav;
     try {
-      notes = await client().list('notes');
+      const listed = await client().list('notes');
+      if (ticket !== nav) return;
+      notes = listed;
       sync.recordOk('list');
       renderList();
     } catch (err) {
+      if (ticket !== nav) return;
       if (err instanceof TailhubError && err.status === 401) {
         renderSettings('That token was not accepted — check it on the hub.');
       } else {
@@ -192,6 +278,7 @@
   }
 
   function renderList() {
+    view = 'list';
     const cards = notes.map((n) => `
       <button class="note-card" data-id="${esc(n.id)}">
         <span class="stamp">r${n.revision} · synced</span>
@@ -205,7 +292,8 @@
       <div class="status" id="status"></div>`;
     bindHead();
     document.getElementById('new').addEventListener('click', () => {
-      editing = { id: randomId(), title: '', body: '', revision: 0 };
+      nav += 1;
+      editing = { id: randomId(), title: '', body: '', savedTitle: '', savedBody: '', revision: 0 };
       conflict = null;
       renderEditor();
     });
@@ -214,29 +302,47 @@
   }
 
   async function openNote(id) {
+    const ticket = ++nav;
+    // A reload from the editor must not cost the text already typed there.
+    const fail = (message) => {
+      if (view === 'editor') return setStatus(message, true);
+      renderList();
+      setStatus(message, true);
+    };
     try {
       const result = await client().pull('notes', id);
-      if (result.notModified) return;
+      if (ticket !== nav || result.notModified) return;
       const record = result.record;
       let body = '';
       try {
         const payload = await openPayload(record, getPass(), { context: noteContext(id) });
         body = payload && typeof payload === 'object' ? String(payload.body ?? '') : '';
+        // Textareas report LF only; match that or CRLF notes look edited.
+        body = body.replace(/\r\n?/g, '\n');
       } catch (err) {
-        renderSettings(err.message);
+        if (ticket !== nav) return;
+        if (view === 'editor') fail(err.message);
+        else renderSettings(err.message);
         return;
       }
-      editing = { id, title: record.title, body, revision: record.revision, encrypted: Boolean(record.encryption) };
+      if (ticket !== nav) return;
+      editing = {
+        id, title: record.title, body, savedTitle: record.title, savedBody: body,
+        revision: record.revision, encrypted: Boolean(record.encryption),
+      };
       conflict = null;
       sync.setRevision('notes', id, record.revision);
       renderEditor();
     } catch (err) {
-      renderList();
-      setStatus(err.message, true);
+      if (ticket === nav) fail(err.message);
     }
   }
 
   function renderEditor() {
+    view = 'editor';
+    // Redrawing replaces the fields, so carry the cursor across.
+    const focused = ['title', 'body'].includes(document.activeElement?.id) ? document.activeElement : null;
+    const cursor = focused && { id: focused.id, start: focused.selectionStart, end: focused.selectionEnd };
     const conflictBanner = conflict ? `
       <div class="banner">
         <b>This note changed on another device.</b><br>
@@ -251,9 +357,9 @@
       ${conflictBanner}
       <div class="editor">
         <input type="text" id="title" placeholder="Title" value="${esc(editing.title)}">
-        <textarea id="body" placeholder="Write…">${esc(editing.body)}</textarea>
+        <textarea id="body" placeholder="Write…"></textarea>
         <div class="bar">
-          <button class="save" id="save">Save to hub</button>
+          <button class="save" id="save"${editing.saving ? ' disabled' : ''}>Save to hub</button>
           <button class="plain" id="close">Back</button>
           <span class="word" id="count"></span>
           ${editing.revision ? '<button class="destroy" id="del">Delete</button>' : ''}
@@ -262,62 +368,95 @@
       </div>`;
     bindHead();
     const bodyEl = document.getElementById('body');
+    // Assigned rather than templated: HTML parsing would eat a leading newline.
+    bodyEl.value = editing.body;
     const count = () => {
       const words = bodyEl.value.trim() ? bodyEl.value.trim().split(/\s+/).length : 0;
       document.getElementById('count').textContent = words + ' words';
     };
     count();
     bodyEl.addEventListener('input', count);
-    document.getElementById('close').addEventListener('click', loadList);
+    if (cursor) {
+      const field = document.getElementById(cursor.id);
+      field.focus();
+      field.setSelectionRange(cursor.start, cursor.end);
+    }
+    document.getElementById('close').addEventListener('click', () => {
+      if (mayLeave()) loadList();
+    });
     document.getElementById('save').addEventListener('click', () => saveNote(false));
     if (conflict) {
       document.getElementById('theirs').addEventListener('click', () => { conflict = null; openNote(editing.id); });
       document.getElementById('mine').addEventListener('click', () => saveNote(true));
     }
+    showRemoteNotice();
     const del = document.getElementById('del');
     if (del) del.addEventListener('click', async () => {
       if (!confirm('Delete this note? The hub keeps its recent history restorable from the console.')) return;
+      const ticket = nav;
+      const note = editing;
+      // Held like a save, so our own tombstone isn't reported as a remote one.
+      note.saving = true;
       try {
-        await client().remove('notes', editing.id, { baseRevision: editing.revision });
-        loadList();
-      } catch (err) { setStatus(err.message, true); }
+        await client().remove('notes', note.id, { baseRevision: note.revision });
+        if (ticket === nav) loadList();
+      } catch (err) {
+        note.saving = false;
+        if (ticket === nav) setStatus(err.message, true);
+      }
     });
   }
 
   async function saveNote(force) {
-    const title = document.getElementById('title').value.trim() || 'Untitled';
-    const body = document.getElementById('body').value;
+    const note = editing;
+    // A second push on the same base revision would conflict with the first.
+    if (note.saving) return;
+    note.saving = true;
+    document.getElementById('save').disabled = true;
+    const ticket = nav;
+    const sent = readForm();
+    const title = sent.title.trim() || 'Untitled';
     setStatus('Saving…');
     try {
       const pass = getPass();
-      const sealed = pass ? await sealPayload({ body }, pass, noteContext(editing.id)) : null;
-      const result = await client().push('notes', editing.id, {
+      const sealed = pass ? await sealPayload({ body: sent.body }, pass, noteContext(note.id)) : null;
+      const result = await client().push('notes', note.id, {
         title,
-        payload: sealed ? sealed.payload : { body },
+        payload: sealed ? sealed.payload : { body: sent.body },
         encryption: sealed ? sealed.encryption : null,
-        baseRevision: editing.revision,
+        baseRevision: note.revision,
         updatedAt: new Date().toISOString(),
         force,
       });
-      editing.title = title;
-      editing.body = body;
-      editing.revision = result.artifact.revision;
-      conflict = null;
-      sync.setRevision('notes', editing.id, result.artifact.revision);
+      sync.setRevision('notes', note.id, result.artifact.revision);
       sync.recordOk('push');
+      note.saving = false;
+      // The writer may have left, or reopened the note, while this was in flight.
+      if (ticket !== nav) return;
+      const now = readForm();
+      note.savedTitle = title;
+      note.savedBody = sent.body;
+      note.title = now.title === sent.title ? title : now.title;
+      note.body = now.body;
+      note.revision = result.artifact.revision;
+      conflict = null;
       renderEditor();
       setStatus('Saved · r' + result.artifact.revision);
     } catch (err) {
-      if (err instanceof TailhubError && err.conflict && err.remote) {
+      note.saving = false;
+      const conflicted = err instanceof TailhubError && err.conflict && err.remote;
+      if (!conflicted) sync.recordError('push', err.message);
+      if (ticket !== nav) return;
+      if (conflicted) {
         // renderEditor() rebuilds the form from `editing`; keep what was typed
         // so the text survives and "Keep mine" pushes it, not the old version.
-        editing.title = title;
-        editing.body = body;
+        Object.assign(note, readForm());
         conflict = err.remote;
         renderEditor();
       } else {
-        sync.recordError('push', err.message);
+        document.getElementById('save').disabled = false;
         setStatus(err.message, true);
+        showRemoteNotice();
       }
     }
   }
@@ -326,6 +465,7 @@
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('sw.js').catch(() => undefined);
   }
+  startWatching();
   loadList();
 </script>
 </body>

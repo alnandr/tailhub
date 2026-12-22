@@ -204,6 +204,53 @@ describe('ArtifactStore corruption handling', () => {
   });
 });
 
+describe('ArtifactStore read errors', () => {
+  const skip =
+    process.platform === 'win32' || process.getuid?.() === 0
+      ? 'needs POSIX permissions as a non-root user'
+      : false;
+
+  it('does not quarantine a healthy record it cannot read', { skip }, async () => {
+    await store.put(input('a', { x: 1 }, 0), {}, LIMITS);
+    const dir = path.join(root, `case-${n}`, 'data', 'demo', 'items');
+    const current = path.join(dir, 'a.json');
+    const revision = path.join(dir, '.history', 'a', 'r000000001.json');
+    const logged: unknown[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => void logged.push(args);
+    try {
+      await fs.chmod(current, 0o000);
+      await fs.chmod(revision, 0o000);
+      await assert.rejects(() => store.list('demo', 'items'), /EACCES/);
+      await assert.rejects(() => store.history('demo', 'items', 'a'), /EACCES/);
+      await assert.rejects(() => store.bundle('demo'), /EACCES/);
+      // The hub overview still answers; it only leaves the file out of the count.
+      assert.equal(await store.countArtifacts(), 0);
+    } finally {
+      console.error = original;
+      await fs.chmod(current, 0o600);
+      await fs.chmod(revision, 0o600);
+    }
+    assert.equal((await store.list('demo', 'items')).length, 1);
+    assert.equal((await store.history('demo', 'items', 'a')).length, 1);
+    assert.ok(!(await fs.readdir(dir)).some((name) => name.includes('.corrupt-')));
+  });
+
+  it('continues revision numbers after a current record is quarantined', async () => {
+    for (let i = 0; i < 3; i += 1) await store.put(input('a', { v: i }, i), {}, LIMITS);
+    const file = path.join(root, `case-${n}`, 'data', 'demo', 'items', 'a.json');
+    await fs.writeFile(file, '{ not json', 'utf8');
+    await assert.rejects(() => store.get('demo', 'items', 'a'), CorruptArtifactError);
+
+    const again = await store.put(input('a', { v: 'new' }, 0), {}, LIMITS);
+    assert.ok(again.ok);
+    if (!again.ok) return;
+    assert.equal(again.record.revision, 4);
+    const history = await store.history('demo', 'items', 'a');
+    assert.deepEqual(history.map((h) => h.revision), [4, 3, 2]);
+  });
+});
+
 describe('ArtifactStore bundles', () => {
   it('exports live records and tombstones, imports with per-entry conflicts', async () => {
     await store.put(input('a', { v: 1 }, 0), {}, LIMITS);

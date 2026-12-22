@@ -282,10 +282,24 @@
     URL.revokeObjectURL(a.href);
   }
 
-  // Multi-line strings are split too, so a note's body compares line by line.
-  const artifactLines = (artifact) => ['title: ' + artifact.title].concat(
-    JSON.stringify(artifact.payload ?? null, null, 2).split('\n')
-      .flatMap((line) => line.split(/(?<=(?<!\\)(?:\\\\)*\\n)/)));
+  // JSON laid out for comparing: no trailing commas, and multi-line strings as
+  // their own lines, so appending to a note changes only the lines appended.
+  function valueLines(value, pad, label) {
+    const head = pad + label;
+    if (typeof value === 'string' && value.includes('\n')) {
+      return [head + '"""', ...value.split('\n').map((line) => pad + '  ' + line), pad + '"""'];
+    }
+    if (value && typeof value === 'object') {
+      const list = Array.isArray(value);
+      const inner = Object.entries(value).flatMap(([key, item]) =>
+        valueLines(item, pad + '  ', list ? '' : JSON.stringify(key) + ': '));
+      const [open, close] = list ? '[]' : '{}';
+      return inner.length ? [head + open, ...inner, pad + close] : [head + open + close];
+    }
+    return [head + JSON.stringify(value)];
+  }
+  const artifactLines = (artifact) =>
+    ['title: ' + artifact.title, ...valueLines(artifact.payload ?? null, '', '')];
 
   // Longest-common-subsequence diff, as [' ' | '-' | '+', line] pairs.
   function diffLines(a, b) {

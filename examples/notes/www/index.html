@@ -162,6 +162,68 @@
     el.className = 'status' + (isError ? ' err' : '');
   }
 
+  // ---- Live updates ----------------------------------------------------------
+
+  let stopWatching = null;
+  let refreshTimer = 0;
+  // Without change events (older hub, no token) the app works as before.
+  function startWatching() {
+    stopWatching?.();
+    stopWatching = null;
+    if (!sync.getToken() || document.hidden) return;
+    const changed = () => {
+      clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(refresh, 200);
+    };
+    stopWatching = client().watch({ onChange: changed, onConnect: changed });
+  }
+  // Release the connection in background tabs; reconnecting re-lists.
+  document.addEventListener('visibilitychange', startWatching);
+
+  async function refresh() {
+    if (view === 'settings') return;
+    const ticket = nav;
+    let listed;
+    try {
+      listed = await client().list('notes', { includeDeleted: true });
+    } catch {
+      return;
+    }
+    if (ticket !== nav) return;
+    if (view === 'editor') {
+      editing.remote = listed.find((n) => n.id === editing.id);
+      showRemoteNotice();
+      return;
+    }
+    const live = listed.filter((n) => !n.deleted);
+    const signature = (list) => list.map((n) => n.id + '@' + n.revision).join();
+    if (signature(live) === signature(notes)) return;
+    notes = live;
+    sync.recordOk('list');
+    const focused = document.activeElement?.dataset.id;
+    renderList();
+    if (focused) app.querySelector(`[data-id="${CSS.escape(focused)}"]`)?.focus();
+  }
+
+  // Only ever adds a notice: the text being edited is left exactly as it is.
+  function showRemoteNotice() {
+    document.getElementById('remote')?.remove();
+    const { remote, revision, saving, id } = editing;
+    if (conflict || saving || !remote || remote.revision <= revision) return;
+    const banner = document.createElement('div');
+    banner.className = 'banner';
+    banner.id = 'remote';
+    banner.innerHTML = remote.deleted
+      ? '<b>This note was deleted on another device.</b>'
+      : `<b>This note changed on another device.</b><br>
+        The hub now has r${esc(remote.revision)}${remote.deviceName ? ' from ' + esc(remote.deviceName) : ''}.
+        <div class="bar"><button class="plain" id="reload">Load theirs</button></div>`;
+    app.querySelector('.editor').before(banner);
+    banner.querySelector('#reload')?.addEventListener('click', () => {
+      if (mayLeave()) openNote(id);
+    });
+  }
+
   // ---- Views ----------------------------------------------------------------
 
   function renderSettings(message) {
@@ -190,6 +252,7 @@
       sync.setToken(document.getElementById('tok').value);
       sync.setDeviceName(document.getElementById('dev').value);
       passphrase = document.getElementById('pass').value;
+      startWatching();
       loadList();
     });
   }
@@ -326,14 +389,21 @@
       document.getElementById('theirs').addEventListener('click', () => { conflict = null; openNote(editing.id); });
       document.getElementById('mine').addEventListener('click', () => saveNote(true));
     }
+    showRemoteNotice();
     const del = document.getElementById('del');
     if (del) del.addEventListener('click', async () => {
       if (!confirm('Delete this note? The hub keeps its recent history restorable from the console.')) return;
       const ticket = nav;
+      const note = editing;
+      // Held like a save, so our own tombstone isn't reported as a remote one.
+      note.saving = true;
       try {
-        await client().remove('notes', editing.id, { baseRevision: editing.revision });
+        await client().remove('notes', note.id, { baseRevision: note.revision });
         if (ticket === nav) loadList();
-      } catch (err) { if (ticket === nav) setStatus(err.message, true); }
+      } catch (err) {
+        note.saving = false;
+        if (ticket === nav) setStatus(err.message, true);
+      }
     });
   }
 
@@ -386,6 +456,7 @@
       } else {
         document.getElementById('save').disabled = false;
         setStatus(err.message, true);
+        showRemoteNotice();
       }
     }
   }
@@ -394,6 +465,7 @@
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('sw.js').catch(() => undefined);
   }
+  startWatching();
   loadList();
 </script>
 </body>

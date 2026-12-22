@@ -59,6 +59,8 @@
   .nameplate small { color: var(--dim); letter-spacing: 0.1em; font-weight: 400; margin-left: 10px; }
   .facts { margin-left: auto; display: flex; gap: 18px; font: 12px var(--mono); color: var(--dim); }
   .facts b { color: var(--paper); font-weight: 600; }
+  .live { font: 11px var(--mono); letter-spacing: 0.1em; text-transform: uppercase; color: var(--mint); }
+  .live.wait { color: var(--amber); }
   button.disconnect { padding: 4px 10px; font: 11px var(--mono); letter-spacing: 0.06em; }
   .tokens-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 4px 0 6px; }
 
@@ -172,6 +174,7 @@
     <span class="led" id="led"></span>
     <span class="nameplate">Tailhub <small id="version"></small></span>
     <span class="facts" id="facts"></span>
+    <span class="live" id="live" hidden></span>
     <button class="quiet disconnect" id="disconnect" hidden>Disconnect</button>
   </div>
 </header>
@@ -190,6 +193,55 @@
   };
   // Bumped on every view change, so a slow response can't replace a later view.
   let nav = 0;
+  // The app and artifact views stay current through the hub's change stream.
+  const watch = { app: null, stop: null, onChange: null, timer: 0 };
+  const sdk = import('/sdk/index.js').catch(() => null);
+
+  function setLive(mode) {
+    const el = $('#live');
+    el.hidden = !mode;
+    el.className = 'live' + (mode === 'wait' ? ' wait' : '');
+    el.textContent = mode === 'wait' ? 'reconnecting' : mode ? 'live' : '';
+  }
+
+  function stopWatching() {
+    watch.stop?.();
+    clearTimeout(watch.timer);
+    Object.assign(watch, { app: null, stop: null, onChange: null });
+    setLive('');
+  }
+
+  // Keep one stream for the app on screen; `onChange` refreshes the view.
+  async function watchApp(appName, onChange) {
+    watch.onChange = onChange;
+    if (watch.app === appName) return;
+    watch.stop?.();
+    watch.app = appName;
+    watch.stop = null;
+    setLive('');
+    const module = await sdk;
+    if (!module || watch.app !== appName || watch.stop || document.hidden) return;
+    const changed = () => {
+      clearTimeout(watch.timer);
+      watch.timer = setTimeout(() => watch.onChange?.(), 250);
+    };
+    const client = new module.TailhubClient({ baseUrl: location.origin, app: appName, token: state.token });
+    watch.stop = client.watch({
+      onChange: changed,
+      onConnect: () => { setLive('on'); changed(); },
+      onError: (_error, willRetry) => setLive(willRetry ? 'wait' : ''),
+    });
+  }
+
+  // A background tab gives up its connection; reconnecting refreshes the view.
+  document.addEventListener('visibilitychange', () => {
+    const { app, onChange } = watch;
+    if (!app) return;
+    watch.stop?.();
+    Object.assign(watch, { app: null, stop: null });
+    if (document.hidden) Object.assign(watch, { app, onChange });
+    else watchApp(app, onChange);
+  });
 
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
@@ -271,6 +323,7 @@
 
   function viewConnect(message) {
     nav += 1;
+    stopWatching();
     setLed('off');
     main.innerHTML = `
       <div class="crumbs">console</div>
@@ -321,6 +374,7 @@
 
   function viewApps() {
     nav += 1;
+    stopWatching();
     const cards = state.apps.map((app) => `
       <div class="app-card" data-app="${esc(app.app)}" role="button" tabindex="0">
         <div class="card-head">
@@ -411,40 +465,51 @@
       viewApp(appName);
     });
 
-    const holder = $('#collections');
-    const sections = [];
-    for (const collection of Object.keys(app.collections)) {
-      try {
-        const q = state.includeDeleted ? '?includeDeleted=1' : '';
-        const { artifacts } = await api('/v1/apps/' + encodeURIComponent(appName) + '/' + encodeURIComponent(collection) + q);
-        const rows = artifacts.map((a) => `
-          <tr class="row" data-c="${esc(collection)}" data-id="${esc(a.id)}">
-            <td>${esc(a.title)}
-              ${a.encrypted ? '<span class="chip enc">encrypted</span>' : ''}
-              ${a.deleted ? '<span class="chip del">deleted</span>' : ''}
-            </td>
-            <td class="mono dim">${esc(a.id)}</td>
-            <td class="num">r${a.revision}</td>
-            <td class="dim">${esc(fmtTime(a.updatedAt))}</td>
-            <td class="dim">${esc(a.deviceName || (a.deviceId || '').slice(0, 8) || '—')}</td>
-            <td class="num dim">${fmtBytes(a.bytes)}</td>
-          </tr>`).join('');
-        sections.push(`
-          <div class="card">
-            <div class="label">${esc(collection)} · ${artifacts.length}</div>
-            ${artifacts.length ? `<table>
-              <thead><tr><th>Title</th><th>Id</th><th>Rev</th><th>Updated</th><th>Device</th><th>Size</th></tr></thead>
-              <tbody>${rows}</tbody></table>`
-            : '<div class="empty">Nothing synced to this collection yet.</div>'}
-          </div>`);
-      } catch (err) {
-        sections.push('<div class="card"><div class="label">' + esc(collection) + '</div><div class="status err">' + esc(err.message) + '</div></div>');
+    let latest = 0;
+    const loadCollections = async () => {
+      const load = ++latest;
+      const sections = [];
+      const manifest = state.apps.find((a) => a.app === appName) || app;
+      for (const collection of Object.keys(manifest.collections)) {
+        try {
+          const q = state.includeDeleted ? '?includeDeleted=1' : '';
+          const { artifacts } = await api('/v1/apps/' + encodeURIComponent(appName) + '/' + encodeURIComponent(collection) + q);
+          const rows = artifacts.map((a) => `
+            <tr class="row" data-c="${esc(collection)}" data-id="${esc(a.id)}">
+              <td>${esc(a.title)}
+                ${a.encrypted ? '<span class="chip enc">encrypted</span>' : ''}
+                ${a.deleted ? '<span class="chip del">deleted</span>' : ''}
+              </td>
+              <td class="mono dim">${esc(a.id)}</td>
+              <td class="num">r${a.revision}</td>
+              <td class="dim">${esc(fmtTime(a.updatedAt))}</td>
+              <td class="dim">${esc(a.deviceName || (a.deviceId || '').slice(0, 8) || '—')}</td>
+              <td class="num dim">${fmtBytes(a.bytes)}</td>
+            </tr>`).join('');
+          sections.push(`
+            <div class="card">
+              <div class="label">${esc(collection)} · ${artifacts.length}</div>
+              ${artifacts.length ? `<table>
+                <thead><tr><th>Title</th><th>Id</th><th>Rev</th><th>Updated</th><th>Device</th><th>Size</th></tr></thead>
+                <tbody>${rows}</tbody></table>`
+              : '<div class="empty">Nothing synced to this collection yet.</div>'}
+            </div>`);
+        } catch (err) {
+          sections.push('<div class="card"><div class="label">' + esc(collection) + '</div><div class="status err">' + esc(err.message) + '</div></div>');
+        }
+        if (ticket !== nav || load !== latest) return;
       }
+      const holder = $('#collections');
+      holder.innerHTML = sections.join('');
+      holder.querySelectorAll('tr.row').forEach((tr) =>
+        tr.addEventListener('click', () => viewArtifact(appName, tr.dataset.c, tr.dataset.id)));
+    };
+    watchApp(appName, async () => {
       if (ticket !== nav) return;
-    }
-    holder.innerHTML = sections.join('');
-    holder.querySelectorAll('tr.row').forEach((tr) =>
-      tr.addEventListener('click', () => viewArtifact(appName, tr.dataset.c, tr.dataset.id)));
+      await refreshHub().catch(() => undefined);
+      if (ticket === nav) await loadCollections();
+    });
+    await loadCollections();
   }
 
   async function viewArtifact(appName, collection, id) {
@@ -464,6 +529,15 @@
       }
     }
     const meta = record || gone;
+    let busy = false; // our own delete or restore must not redraw mid-flight
+    watchApp(appName, async () => {
+      if (ticket !== nav || busy) return;
+      refreshHub().catch(() => undefined);
+      const current = await api(base).catch((err) => err.body?.artifact ?? null);
+      if (ticket === nav && !busy && current && current.revision !== meta.revision) {
+        viewArtifact(appName, collection, id);
+      }
+    });
     let history = [];
     try { history = (await api(base + '/history')).revisions; } catch { /* optional */ }
     if (ticket !== nav) return;
@@ -527,11 +601,15 @@
       });
       $('#del').addEventListener('click', async () => {
         if (!confirm('Delete "' + meta.title + '"? A tombstone revision is written; retained history stays restorable.')) return;
+        busy = true;
         try {
           await api(base + '?baseRevision=' + meta.revision, { method: 'DELETE' });
           await refreshHub();
           if (ticket === nav) viewApp(appName);
-        } catch (err) { const st = $('#st'); st.className = 'status err'; st.textContent = err.message; }
+        } catch (err) {
+          busy = false;
+          const st = $('#st'); st.className = 'status err'; st.textContent = err.message;
+        }
       });
     }
     const restoreButtons = main.querySelectorAll('[data-restore]');
@@ -539,6 +617,7 @@
     restoreButtons.forEach((btn) =>
       btn.addEventListener('click', async () => {
         setRestoring(true);
+        busy = true;
         try {
           const old = await api(base + '/history/' + btn.dataset.restore);
           // Based on the revision on screen, so a newer push is never
@@ -555,6 +634,7 @@
         } catch (err) {
           if (ticket !== nav) return;
           setRestoring(false);
+          busy = false;
           const st = $('#st');
           st.className = 'status err';
           if (err.status === 409 && err.body && err.body.remote) {
